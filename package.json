@@ -1,0 +1,18 @@
+{
+  "name": "yuguo-jingrong-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "玉国金融后端 API（主代理 + 游戏引擎 + 忘记密码）",
+  "type": "module",
+  "main": "server.mjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node --check server.mjs && node --check val-town-proxy.js && node --check val-town-proxy-game.js && node --check val-town-proxy-forgot-password.js && node --check security/core.js",
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "mailtrap": "^6.3.1"
+  }
+}
