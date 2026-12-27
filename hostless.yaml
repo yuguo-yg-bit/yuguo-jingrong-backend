@@ -1,0 +1,21 @@
+# Hostless 部署配置（与平台创建页对应；后续改这个文件即可改配置）
+build:
+  command: "npm run build"
+  system: auto
+
+working_directory: "/"
+
+start_command: "npm start"
+
+scaling:
+  min_cpu: 0.1
+  max_cpu: 0.1
+  min_memory: 256
+  max_memory: 256
+  min_replicas: 1
+  max_replicas: 1
+
+health_check:
+  type: http
+  http_path: "/health"
+  interval_in_seconds: 15
