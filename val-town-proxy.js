@@ -8,6 +8,7 @@ import { MailtrapClient } from "mailtrap";
 import {
   SECURITY_HEADERS, corsHeaders, timingSafeEqual, pbkdf2Hash, pbkdf2Verify,
   isRateLimited, isValidUsername,
+  issueActionToken, verifyActionEnvelope, sha256Hex,
 } from "./security/core.js";
 
 let _negativePointsFixed = false;
@@ -167,6 +168,46 @@ export default async function (req) {
         });
       });
       return { columns, rows: unwrappedRows };
+    }
+
+    // ========== 请求体解析 + 动作令牌/请求签名验证 ==========
+    // 所有业务请求收到的是：{ action, token, userHash, sign, payload }
+    // 校验通过后把 payload 作为后续业务 body，身份完全取自签名的 token。
+    let _jsonBody = null;
+    let _bodyParsed = false;
+    let _verifiedAction = null;
+    async function bodyJson() {
+      if (_bodyParsed) return _jsonBody;
+      _bodyParsed = true;
+      const ct = String(req.headers.get("content-type") || "");
+      if (req.method === "POST" && ct.indexOf("application/json") !== -1) {
+        try { _jsonBody = await req.json(); } catch (e) { _jsonBody = null; }
+      }
+      return _jsonBody;
+    }
+    const _earlyBody = await bodyJson();
+    if (req.method === "POST" && _earlyBody && typeof _earlyBody === "object"
+        && _earlyBody.action !== undefined && _earlyBody.token !== undefined
+        && _earlyBody.userHash !== undefined && _earlyBody.sign !== undefined) {
+      const _vr = await verifyActionEnvelope(_earlyBody);
+      if (!_vr.ok) {
+        return jsonResponse({
+          error: _vr.error,
+          code: _vr.code || "ACTION_INVALID",
+          tokenExpired: _vr.code === "ACTION_TOKEN_EXPIRED" || _vr.code === "ACTION_TOKEN_INVALID"
+        }, _vr.status || 401);
+      }
+      _verifiedAction = _vr;
+      _jsonBody = _vr.payload;
+    }
+    function verifyActionName(expected) {
+      if (!_verifiedAction) {
+        return { error: "缺少动作令牌与请求签名，请重新登录", code: "ACTION_REQUIRED" };
+      }
+      if (expected && _verifiedAction.action !== expected) {
+        return { error: "动作与请求签名不匹配", code: "ACTION_MISMATCH" };
+      }
+      return null;
     }
 
  if (path === "/health") {
@@ -437,7 +478,20 @@ export default async function (req) {
   "vouchers.users": { sql: "SELECT DISTINCT user_id FROM vouchers ORDER BY user_id ASC LIMIT 1000", auth: "admin" },
   "chat.mark_read": { sql: "UPDATE chat_messages SET is_read=1 WHERE user_id=?", auth: "user", owner: 0 },
   "levels.get": { sql: "SELECT * FROM user_levels WHERE user_id=? LIMIT 1", auth: "user", owner: 0 },
-  "vouchers.delete": { sql: "DELETE FROM vouchers WHERE id=?", auth: "user", voucher: 0 },
+  "vouchers.delete": { auth: "user", voucher: 0, run: async function (p, sess) {
+    var id = String(p[0] || "");
+    if (sess.role !== "admin") {
+      var cur = await dbOne("SELECT status FROM vouchers WHERE id=?", [id]);
+      if (!cur) return { ok: false, error: "凭证不存在" };
+      var st = String(cur[0] || "");
+      if (["待审核", "pending", ""].indexOf(st) === -1) {
+        return { ok: false, error: "凭证已进入审核/交易流程，不能删除" };
+      }
+    }
+    var r = await execTurso("DELETE FROM vouchers WHERE id=?", [id]);
+    if (!r.ok) return { ok: false, error: "删除失败" };
+    return { ok: true, affectedRowCount: 1 };
+  } },
   "vouchers.update_lottery": { sql: "UPDATE vouchers SET discount=?, final_price=?, updated_at=? WHERE id=?", auth: "admin" },
   "reg.list": { sql: "SELECT * FROM registrations ORDER BY created_at DESC LIMIT 500", auth: "admin" },
   "reg.approve": { sql: "UPDATE registrations SET review_status='approved' WHERE id=?", auth: "admin" },
@@ -493,25 +547,79 @@ export default async function (req) {
   "community.ban_remove": { sql: "DELETE FROM community_bans WHERE user_id=?", auth: "admin" },
   "community.status_delete": { sql: "DELETE FROM community_statuses WHERE id=?", auth: "admin" },
   "levels.list": { sql: "SELECT * FROM user_levels LIMIT 500", auth: "user" },
-  "levels.upsert": { sql: "INSERT OR REPLACE INTO user_levels (user_id, level, exp, streak_days, total_vouchers, basic_tickets, rare_tickets, last_login, last_upload, badges, avatar, theme, avatar_frame, bio, location, joined_at, cover, last_wheel_free, discount_backup, nickname, real_name, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", auth: "user", owner: 0 },
+  // 用户等级/资料：非管理员只能改展示资料，抽奖券、免费转盘、折扣备份等关键字段以数据库为准
+  "levels.upsert": { auth: "user", owner: 0, run: async function (p, sess) {
+    var uid = String(p[0] || "");
+    if (sess.role !== "admin") {
+      if (uid !== String(sess.username)) return { ok: false, error: "无权操作他人数据" };
+      var cur = await dbOne("SELECT level, exp, streak_days, total_vouchers, basic_tickets, rare_tickets, last_login, last_upload, badges, last_wheel_free, discount_backup FROM user_levels WHERE user_id=?", [uid]);
+      var clampInt = function (v, lo, hi) {
+        var n = parseInt(v, 10);
+        if (!isFinite(n)) n = lo;
+        return Math.max(lo, Math.min(hi, n));
+      };
+      p[1] = clampInt(p[1], 1, 100);
+      p[2] = clampInt(p[2], 0, 1000000);
+      p[3] = clampInt(p[3], 0, 3650);
+      p[4] = clampInt(p[4], 0, 100000);
+      // 关键字段一律保留数据库原值（无记录则用安全默认值），防止客户端伪造
+      p[5] = cur ? cur[4] : 0;
+      p[6] = cur ? cur[5] : 0;
+      p[9] = cur ? cur[8] : "[]";
+      p[17] = cur ? cur[9] : "";
+      p[18] = cur ? cur[10] : "[]";
+      p[21] = new Date().toISOString();
+    }
+    var r = await execTurso(
+      "INSERT OR REPLACE INTO user_levels (user_id, level, exp, streak_days, total_vouchers, basic_tickets, rare_tickets, last_login, last_upload, badges, avatar, theme, avatar_frame, bio, location, joined_at, cover, last_wheel_free, discount_backup, nickname, real_name, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      p
+    );
+    if (!r.ok) return { ok: false, error: "更新失败" };
+    return { ok: true, affectedRowCount: 1 };
+  } },
   "tickets.count": { sql: "SELECT COUNT(*) AS cnt FROM lottery_tickets WHERE user_id=? AND status='unused' AND expires_at > ?", auth: "user", owner: 0 },
   "tickets.expired_count": { sql: "SELECT COUNT(*) AS cnt FROM lottery_tickets WHERE user_id=? AND (status='expired' OR expires_at <= ?)", auth: "user", owner: 0 },
   "tickets.add": { sql: "INSERT INTO lottery_tickets (id, user_id, ticket_type, source, status, expires_at, created_at) VALUES (?,?,?,?,'unused',?,?)", auth: "admin" },
   "tickets.use": { sql: "UPDATE lottery_tickets SET status='used', used_at=? WHERE id=(SELECT id FROM lottery_tickets WHERE user_id=? AND status='unused' AND expires_at > ? LIMIT 1)", auth: "user", owner: 1 },
   "tickets.expire_old": { sql: "UPDATE lottery_tickets SET status='expired' WHERE status IN ('unused','used') AND expires_at <= ? AND user_id=?", auth: "user", owner: 1 },
-  "lottery.record_add": { sql: "INSERT INTO lottery_records (id, user_id, voucher_id, pool_type, prize_id, prize_name, prize_cash, prize_rate, voucher_amount, final_reward, is_win, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", auth: "user", owner: 1 },
+  // 抽奖记录只允许由 /lottery/draw 服务端写入，前端不得自行伪造中奖结果
+  "lottery.record_add": { auth: "admin", sql: "INSERT INTO lottery_records (id, user_id, voucher_id, pool_type, prize_id, prize_name, prize_cash, prize_rate, voucher_amount, final_reward, is_win, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)" },
   "winwall.list": { sql: "SELECT * FROM win_wall ORDER BY created_at DESC LIMIT 200", auth: "user" },
-  "winwall.add": { sql: "INSERT INTO win_wall (id, user_id, prize_name, prize_cash, pool_type, voucher_amount, created_at) VALUES (?,?,?,?,?,?,?)", auth: "user", owner: 1 },
+  // 中奖墙仅接受服务端已开奖记录对应的奖项，防止客户端随意编造中奖信息
+  "winwall.add": { auth: "user", owner: 1, run: async function (p, sess) {
+    var uid = String(p[1] || "");
+    if (sess.role !== "admin" && uid !== String(sess.username)) return { ok: false, error: "无权操作他人数据" };
+    var prizeName = String(p[2] || "");
+    var since = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    var match = await dbOne("SELECT 1 FROM lottery_draws WHERE user_id=? AND discount=? AND created_at>=? LIMIT 1", [uid, prizeName, since]);
+    if (!match && sess.role !== "admin") return { ok: false, error: "无对应有效开奖记录" };
+    var cash = Math.max(0, Math.min(100000, parseFloat(p[3]) || 0));
+    var r = await execTurso("INSERT INTO win_wall (id, user_id, prize_name, prize_cash, pool_type, voucher_amount, created_at) VALUES (?,?,?,?,?,?,?)",
+      [String(p[0] || ""), uid, prizeName.slice(0, 40), cash, String(p[4] || "basic"), Math.max(0, parseFloat(p[5]) || 0), String(p[6] || new Date().toISOString())]);
+    if (!r.ok) return { ok: false, error: "写入失败" };
+    return { ok: true, affectedRowCount: 1 };
+  } },
   "tasks.list": { sql: "SELECT * FROM task_rewards WHERE user_id=? ORDER BY created_at DESC", auth: "user", owner: 0 },
-  "tasks.add": { sql: "INSERT INTO task_rewards (id, user_id, task_id, reward_type, reward_amount, claimed_at, created_at) VALUES (?,?,?,?,?,?,?)", auth: "user", owner: 1 },
+  // 任务奖励流水仅做展示同步：用户只能写自己、奖励额度强制限制在安全范围
+  "tasks.add": { auth: "user", owner: 1, run: async function (p, sess) {
+    var uid = String(p[1] || "");
+    if (sess.role !== "admin" && uid !== String(sess.username)) return { ok: false, error: "无权操作他人数据" };
+    var amt = Number(p[4] || 0);
+    if (!isFinite(amt) || amt < 0 || amt > 500) amt = 0;
+    var r = await execTurso("INSERT INTO task_rewards (id, user_id, task_id, reward_type, reward_amount, claimed_at, created_at) VALUES (?,?,?,?,?,?,?)",
+      [String(p[0] || ""), uid, String(p[2] || "").slice(0, 60), String(p[3] || "").slice(0, 30), amt, String(p[5] || new Date().toISOString()), String(p[6] || new Date().toISOString())]);
+    if (!r.ok) return { ok: false, error: "写入失败" };
+    return { ok: true, affectedRowCount: 1 };
+  } },
   "outfits.list": { sql: "SELECT outfit_id FROM user_outfits WHERE user_id=? ORDER BY unlocked_at ASC", auth: "user", owner: 0 },
   "outfits.unlock": { sql: "INSERT OR IGNORE INTO user_outfits (id, user_id, outfit_id, unlocked_at) VALUES (?,?,?,?)", auth: "user", owner: 1 },
   "risk.get": { sql: "SELECT * FROM risk_control WHERE id='global' LIMIT 1", auth: "user" },
   "risk.update": { sql: "INSERT OR REPLACE INTO risk_control (id, monthly_budget, monthly_spent, per_user_monthly_cap, per_ticket_cap, rare_pool_open, month_key, updated_at) VALUES ('global',?,?,?,?,?,?,?)", auth: "admin" },
   "monthly.get": { sql: "SELECT * FROM user_monthly_rewards WHERE user_id=? AND month_key=? LIMIT 1", auth: "user", owner: 0 },
-  "monthly.add": { sql: "INSERT INTO user_monthly_rewards (id, user_id, month_key, total_reward, draw_count, updated_at) VALUES (?,?,?,?,1,?) ON CONFLICT(id) DO UPDATE SET total_reward = total_reward + ?, draw_count = draw_count + 1, updated_at=?", auth: "user", owner: 1 },
+  "monthly.add": { sql: "INSERT INTO user_monthly_rewards (id, user_id, month_key, total_reward, draw_count, updated_at) VALUES (?,?,?,?,1,?) ON CONFLICT(id) DO UPDATE SET total_reward = total_reward + ?, draw_count = draw_count + 1, updated_at=?", auth: "admin" },
   "users.create_account": { sql: "INSERT INTO users (id, password_hash, points, sign_ins, last_sign_in, streak_days, frozen, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)", auth: "user", owner: 0 },
-  "points.log_add": { sql: "INSERT INTO points_records (id, user_id, delta, reason, created_at) VALUES (?,?,?,?,?)", auth: "user", owner: 1 },
+  // 积分展示流水由 /points/action 服务端写入，前端不再自行插入
+  "points.log_add": { sql: "INSERT INTO points_records (id, user_id, delta, reason, created_at) VALUES (?,?,?,?,?)", auth: "admin" },
   "users.signin_update": { sql: "UPDATE users SET sign_ins = ?, last_sign_in = ?, streak_days = ?, updated_at = ? WHERE id = ?", auth: "admin", owner: 4 },
   "users.signin": { auth: "user", owner: 0, run: async function (p) {
     var userId = String(p[0] || "");
@@ -556,8 +664,16 @@ export default async function (req) {
           // 已开奖的凭证：折扣与最终结算价由服务端开奖结果锁定，用户编辑不得覆盖
           var lockedDiscount = String(cur[1] || "");
           var lockedFinal = String(cur[2] || "");
-          if (lockedDiscount && p.length > 6) p[6] = lockedDiscount;
-          if (lockedFinal && p.length > 21) p[21] = lockedFinal;
+          var amtUser = parseFloat(p[5]);
+          if (!isFinite(amtUser) || amtUser < 0 || amtUser > 100000000) {
+            return { ok: false, error: "凭证金额不合法" };
+          }
+          if (p.length > 6) p[6] = lockedDiscount || "";
+          if (p.length > 21) p[21] = lockedFinal || "";
+          // 补贴比例/金额、审核结果由管理员审核时写入，用户编辑时清空
+          if (p.length > 18) p[18] = "";
+          if (p.length > 19) p[19] = "";
+          if (p.length > 20) p[20] = "";
         }
         var sql = "UPDATE vouchers SET shop_name=?, shop_photo=?, order_photos=?, latitude=?, longitude=?, amount=?, discount=?, payment_method=?, remark=?, signature=?, reject_reason=?, platform=?, order_no=?, product_photo=?, shopping_photos=?, electric_category=?, electric_brand=?, electric_apply_amount=?, electric_subsidy_rate=?, electric_subsidy_amount=?, review_result=?, final_price=?, updated_at=? WHERE id=?";
         var r = await execTurso(sql, p);
@@ -624,7 +740,8 @@ export default async function (req) {
         logAudit("VOUCHER_FIELDS_UPDATE", String(sess && sess.username || ""), "vouchers", id, "管理员修改凭证字段: " + Object.keys(fields).filter(function (k) { return allowed.indexOf(k) > -1; }).join(",") + (awarded ? ("，发放奖励 " + awarded + " 积分") : ""), "/db", "", "ok");
         return { ok: true, affectedRowCount: 1, awarded: awarded };
       } },
-      "levels.increment": { auth: "user", owner: 0, run: async function (p) {
+      // 等级字段只能由服务端业务逻辑累加，普通用户禁止直接调用
+      "levels.increment": { auth: "admin", owner: 0, run: async function (p) {
         var columnMap = { exp: "exp", streak: "streak_days", totalVouchers: "total_vouchers", basicTickets: "basic_tickets", rareTickets: "rare_tickets" };
         var column = columnMap[String(p[1] || "")];
         if (!column) return { ok: false, error: "非法字段" };
@@ -724,6 +841,29 @@ export default async function (req) {
         } else if (sess && sess.token) {
           await execTurso("DELETE FROM sessions WHERE username=? AND token<>?", [uid, String(sess.token)]);
           await execTurso("DELETE FROM oauth_tokens WHERE username=? AND token<>?", [uid, String(sess.token)]);
+        } else if (sess && sess.sid) {
+          // 动作令牌只带会话摘要：找出摘要匹配的当前会话并保留，其余会话与 OAuth 凭证一并回收
+          const keepTokens = [];
+          const sq = await execTurso("SELECT token FROM sessions WHERE username=?", [uid]);
+          const srows = sq.data?.results?.[0]?.response?.result?.rows || sq.data?.results?.[0]?.response?.results?.rows || [];
+          for (const r of srows) {
+            const t = String(r[0]?.value ?? r[0] ?? "");
+            if (t && (await sha256Hex(t)).slice(0, 24) === String(sess.sid)) keepTokens.push(t);
+          }
+          const oq = await execTurso("SELECT token FROM oauth_tokens WHERE username=?", [uid]);
+          const orows = oq.data?.results?.[0]?.response?.result?.rows || oq.data?.results?.[0]?.response?.results?.rows || [];
+          for (const r of orows) {
+            const t = String(r[0]?.value ?? r[0] ?? "");
+            if (t && (await sha256Hex(t)).slice(0, 24) === String(sess.sid)) keepTokens.push(t);
+          }
+          if (keepTokens.length > 0) {
+            const ph = keepTokens.map(function () { return "?"; }).join(",");
+            await execTurso("DELETE FROM sessions WHERE username=? AND token NOT IN (" + ph + ")", [uid].concat(keepTokens));
+            await execTurso("DELETE FROM oauth_tokens WHERE username=? AND token NOT IN (" + ph + ")", [uid].concat(keepTokens));
+          } else {
+            await execTurso("DELETE FROM sessions WHERE username=?", [uid]);
+            await execTurso("DELETE FROM oauth_tokens WHERE username=?", [uid]);
+          }
         } else {
           await execTurso("DELETE FROM sessions WHERE username=?", [uid]);
           await execTurso("DELETE FROM oauth_tokens WHERE username=?", [uid]);
@@ -761,11 +901,15 @@ export default async function (req) {
 
     // ========== 具名数据库接口（客户端只传 op 名，不接触 SQL） ==========
     if (path === "/db" && req.method === "POST") {
-      const body = await req.json();
+      const body = await bodyJson();
       const opName = String(body.op || "");
       const params = Array.isArray(body.params) ? body.params : [];
       const def = DB_OPS[opName];
       if (!def) return jsonResponse({ error: "未知操作" }, 400);
+      // 动作名必须与签名中的 action 一致（db:<op>），防止拿 A 动作的签名去调 B 操作
+      if (_verifiedAction && _verifiedAction.action !== ("db:" + opName)) {
+        return jsonResponse({ error: "动作与请求签名不匹配", code: "ACTION_MISMATCH" }, 403);
+      }
       if (params.length > 40) return jsonResponse({ error: "参数过多" }, 400);
       for (let pi = 0; pi < params.length; pi++) {
         const pv = params[pi] === undefined ? "" : params[pi];
@@ -776,7 +920,11 @@ export default async function (req) {
         const s = await requireSession();
         if (s.error) {
           logAudit("DB_UNAUTHORIZED", opName, "", "", s.error, "/db", "", "blocked");
-          return jsonResponse({ error: "未登录或会话已失效，请重新登录" }, 401);
+          return jsonResponse({
+            error: "未登录或会话已失效，请重新登录",
+            code: s.code || "ACTION_REQUIRED",
+            tokenExpired: s.code === "ACTION_TOKEN_EXPIRED" || s.code === "ACTION_TOKEN_INVALID"
+          }, 401);
         }
         sess = s;
         if (def.auth === "admin" && s.role !== "admin") {
@@ -784,9 +932,8 @@ export default async function (req) {
           return jsonResponse({ error: "无权执行该操作" }, 403);
         }
       } else if (def.optionalAuth) {
-        // 匿名留言板等场景：有会话按会话身份，无会话按匿名通道身份
-        const s = await requireSession();
-        if (!s.error) sess = s;
+        // 匿名留言板等场景：带动作信封按签名身份，否则按匿名通道身份
+        if (_verifiedAction && _verifiedAction.sess) sess = _verifiedAction.sess;
       }
       if (sess.role === "anon" && def.anonRewrite) {
         Object.keys(def.anonRewrite).forEach(function (k) { params[Number(k)] = def.anonRewrite[k]; });
@@ -835,11 +982,25 @@ export default async function (req) {
             logAudit("DB_FORBIDDEN_CREATE", sess.username, "vouchers", String(params[0] || ""), "试图覆盖他人凭证 " + opName, "/db", "", "blocked");
             return jsonResponse({ error: "该凭证编号已被占用" }, 403);
           }
-          // 普通用户新建凭证只能进入待审核，禁止自助设置审核结果/支付状态
+          // 普通用户新建凭证只能进入待审核：归属、金额、折扣、补贴、审核结果、最终价、状态全部由服务端裁决
           if (sess.role !== "admin") {
-            if (params.length > 24) params[24] = "待审核";
+            if (params.length > 1) params[1] = String(sess.username);
+            const amtNum = parseFloat(params[5]);
+            if (!isFinite(amtNum) || amtNum < 0 || amtNum > 100000000) {
+              return jsonResponse({ error: "凭证金额不合法" }, 400);
+            }
+            params[5] = String(amtNum);
+            if (params.length > 6) params[6] = "";
+            if (params.length > 11) params[11] = "";
+            if (params.length > 19) params[19] = "";
+            if (params.length > 20) params[20] = "";
             if (params.length > 21) params[21] = "";
+            if (params.length > 22) params[22] = "";
+            if (params.length > 24) params[24] = "待审核";
             if (params.length > 26) params[26] = "pending";
+            const nowIso = new Date().toISOString();
+            if (params.length > 27) params[27] = nowIso;
+            if (params.length > 28) params[28] = nowIso;
             // 每日建券上限：防止脚本批量创建凭证后逐张抽奖刷积分
             if (def.dailyCreateLimit) {
               const cnNow = Date.now();
@@ -890,7 +1051,9 @@ export default async function (req) {
 
     // ========== SQL 透传（仅管理员后台使用） ==========
     if (path === "/sql" && req.method === "POST") {
-      const body = await req.json();
+      const _badSqlAct = verifyActionName("sql:admin");
+      if (_badSqlAct) return jsonResponse({ error: _badSqlAct.error, code: _badSqlAct.code }, 401);
+      const body = await bodyJson();
       const { sql, params } = body;
       const op = String(body.operator || "anonymous").slice(0, 60);
 
@@ -954,7 +1117,7 @@ export default async function (req) {
 
     // ========== 登录（发会话 token，密码哈希校验） ==========
     if (path === "/login" && req.method === "POST") {
-      const body = await req.json();
+      const body = await bodyJson();
       const { username, password, passwordHash, role } = body;
       if (!username || typeof username !== "string" || username.length > 50) {
         return jsonResponse({ error: "缺少合法 username" }, 400);
@@ -1066,22 +1229,53 @@ export default async function (req) {
         if (erows.length === 0) emailOk = false;
       }
 
+      // 登录成功同时签发 60 秒动作令牌，后续业务请求不再直接携带长期会话
+      let actionIssued = null;
+      try {
+        actionIssued = await issueActionToken({ username: dbUser.username, role: dbUser.role, sessionToken: token });
+      } catch (e) {}
+
       logAudit("LOGIN_SUCCESS", dbUser.username, "sessions", token, "登录成功（" + dbUser.role + "）" + (emailOk ? "" : " [需绑定邮箱]"), "/login", "", "ok");
-      return jsonResponse({ ok: true, token, username: dbUser.username, role: dbUser.role, expiresAt, emailBindingRequired: !emailOk });
+      return jsonResponse({
+        ok: true, token, username: dbUser.username, role: dbUser.role, expiresAt,
+        emailBindingRequired: !emailOk,
+        actionToken: actionIssued ? actionIssued.token : "",
+        actionExpiresAt: actionIssued ? actionIssued.expiresAt : "",
+        actionExpiresIn: actionIssued ? actionIssued.expiresIn : 0,
+        userHash: actionIssued ? actionIssued.userHash : ""
+      });
+    }
+
+    // ========== 用长期会话换取 60 秒动作令牌（自动续期用） ==========
+    if (path === "/auth/action-token" && req.method === "POST") {
+      const s = await requireSessionHeader();
+      if (s.error) return jsonResponse({ error: s.error, code: "SESSION_INVALID" }, 401);
+      const issued = await issueActionToken({ username: s.username, role: s.role, sessionToken: s.token });
+      return jsonResponse({ ok: true, token: issued.token, userHash: issued.userHash, expiresIn: issued.expiresIn, expiresAt: issued.expiresAt });
     }
 
     // ========== 会话校验（供游戏引擎/社区代理调用） ==========
     if (path === "/session/validate" && req.method === "GET") {
-      const sess = await requireSession();
+      const sess = await requireSessionHeader();
       if (sess.error) return jsonResponse({ error: sess.error }, 401);
       return jsonResponse({ ok: true, username: sess.username, role: sess.role });
     }
 
     // ========== 邮箱状态检查（仅本人或管理员，防止匿名探测账号邮箱） ==========
-    if (path === "/session/email-check" && req.method === "GET") {
-      const chkSess = await requireSession();
+    if (path === "/session/email-check" && (req.method === "POST" || req.method === "GET")) {
+      let chkSess;
+      let username;
+      if (req.method === "POST") {
+        const bad = verifyActionName("session:email-check");
+        if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+        chkSess = _verifiedAction.sess;
+        const body = await bodyJson();
+        username = body && body.username;
+      } else {
+        chkSess = await requireSessionHeader();
+        username = new URL(req.url).searchParams.get("username");
+      }
       if (chkSess.error) return jsonResponse({ error: chkSess.error }, 401);
-      const username = new URL(req.url).searchParams.get("username");
       if (!username) return jsonResponse({ error: "缺少 username 参数" }, 400);
       if (chkSess.role !== "admin" && String(chkSess.username) !== String(username)) {
         return jsonResponse({ error: "无权查询他人邮箱" }, 403);
@@ -1093,9 +1287,10 @@ export default async function (req) {
     }
 
     // ========== 会话校验（写资金操作强制） ==========
-    async function requireSession() {
+    // 长期会话校验：只用于内部 /session/validate、/auth/action-token 与 GET 兼容接口
+    async function requireSessionHeader() {
       const token = (req.headers.get("x-session-token") || "").trim();
-      if (!token) return { error: "缺少登录会话，请先登录" };
+      if (!token) return { error: "缺少登录会话，请先登录", code: "SESSION_INVALID" };
       // 1) 标准会话
       const q = await execTurso("SELECT username, role, expires_at FROM sessions WHERE token=?", [token]);
       const rows = q.data?.results?.[0]?.response?.result?.rows || q.data?.results?.[0]?.response?.results?.rows || [];
@@ -1103,7 +1298,7 @@ export default async function (req) {
         const username = rows[0][0]?.value ?? rows[0][0];
         const role = rows[0][1]?.value ?? rows[0][1];
         const exp = rows[0][2]?.value ?? rows[0][2];
-        if (exp && new Date(exp).getTime() < Date.now()) return { error: "会话已过期，请重新登录" };
+        if (exp && new Date(exp).getTime() < Date.now()) return { error: "会话已过期，请重新登录", code: "SESSION_INVALID" };
         return { username: String(username), role: String(role || "user"), token };
       }
       // 2) 兼容 OAuth token（oauth_tokens 未过期视为有效会话）
@@ -1112,10 +1307,16 @@ export default async function (req) {
       if (rows2.length > 0) {
         const username = rows2[0][0]?.value ?? rows2[0][0];
         const expMs = Number(rows2[0][1]?.value ?? rows2[0][1] ?? 0);
-        if (expMs > 0 && Date.now() >= expMs) return { error: "OAuth 会话已过期，请重新登录" };
+        if (expMs > 0 && Date.now() >= expMs) return { error: "OAuth 会话已过期，请重新登录", code: "SESSION_INVALID" };
         return { username: String(username), role: "user", token };
       }
-      return { error: "会话无效，请重新登录" };
+      return { error: "会话无效，请重新登录", code: "SESSION_INVALID" };
+    }
+
+    // 业务接口统一要求：有效的 60 秒动作令牌 + 请求签名（verifier 已在入口处完成）
+    async function requireSession() {
+      if (_verifiedAction && _verifiedAction.sess) return _verifiedAction.sess;
+      return { error: "缺少动作令牌与请求签名，请重新登录", code: "ACTION_REQUIRED" };
     }
 
     // ========== 资金操作限流（60 秒内同操作人最多 15 次） ==========
@@ -1139,7 +1340,9 @@ export default async function (req) {
     // ========== 抽奖开奖（服务端唯一可信源） ==========
     // 折扣、最终价、积分全部由服务端抽取并落库；客户端只负责播放动画。
     if (path === "/lottery/draw" && req.method === "POST") {
-      const body = await req.json();
+      const _badDrawAct = verifyActionName("lottery:draw");
+      if (_badDrawAct) return jsonResponse({ error: _badDrawAct.error, code: _badDrawAct.code }, 401);
+      const body = await bodyJson();
       const { userId, voucherId, poolType } = body || {};
 
       const drawSess = await requireSession();
@@ -1210,10 +1413,16 @@ export default async function (req) {
       // 安全：开奖只记录「应发积分」，不入账。积分必须在管理员审核通过后，
       // 由 vouchers.update_status 以 voucher_review_<凭证ID> 幂等入账，
       // 杜绝脚本重复开奖/建券凭空增发积分。
+      const monthKey = new Date().toISOString().substring(0, 7);
+      const umrId = "umr_" + userId + "_" + monthKey;
       const requests = [
         { type: "execute", stmt: { sql: "INSERT OR IGNORE INTO lottery_draws (id,user_id,voucher_id,discount,value,points,created_at) VALUES (?,?,?,?,?,?,?)", args: [drawId, userId, String(voucherId), picked.discount, String(picked.value), pointsAward, now].map(mkArg) } },
         { type: "execute", stmt: { sql: "UPDATE vouchers SET discount=?, final_price=?, updated_at=? WHERE id=?", args: [picked.discount, finalPrice, now, String(voucherId)].map(mkArg) } },
-        { type: "execute", stmt: { sql: "SELECT COALESCE(points,0) FROM users WHERE id=?", args: [userId].map(mkArg) } }
+        { type: "execute", stmt: { sql: "SELECT COALESCE(points,0) FROM users WHERE id=?", args: [userId].map(mkArg) } },
+        // 抽奖记录由服务端直接落库，前端不能伪造中奖结果
+        { type: "execute", stmt: { sql: "INSERT OR IGNORE INTO lottery_records (id, user_id, voucher_id, pool_type, prize_id, prize_name, prize_cash, prize_rate, voucher_amount, final_reward, is_win, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", args: ["lr_" + String(voucherId), userId, String(voucherId), String(poolType || "scratch"), "", picked.discount, 0, String(picked.value), String(amountNum || 0), 0, 1, now].map(mkArg) } },
+        // 月度奖励统计同样由服务端维护
+        { type: "execute", stmt: { sql: "INSERT INTO user_monthly_rewards (id,user_id,month_key,total_reward,draw_count,updated_at) VALUES (?,?,?,?,1,?) ON CONFLICT(id) DO UPDATE SET total_reward = total_reward + ?, draw_count = draw_count + 1, updated_at=?", args: [umrId, userId, monthKey, pointsAward, now, pointsAward, now].map(mkArg) } }
       ];
       const lres = await fetch(TURSO_API, { method: "POST", headers: { Authorization: "Bearer " + TURSO_TOKEN, "Content-Type": "application/json" }, body: JSON.stringify({ requests }) });
       const ldata = await lres.json().catch(function() { return {}; });
@@ -1239,9 +1448,11 @@ export default async function (req) {
 
     // ========== 积分业务动作（规则由服务端决定） ==========
     if (path === "/points/action" && req.method === "POST") {
-      const body = await req.json();
+      const body = await bodyJson();
       const { action, userId, params } = body;
       if (!action || !userId) return jsonResponse({ error: "缺少 action 或 userId" }, 400);
+      const _badPtAct = verifyActionName("points:action:" + String(action));
+      if (_badPtAct) return jsonResponse({ error: _badPtAct.error, code: _badPtAct.code }, 401);
 
       // 鉴权：所有积分动作必须登录，且只能作用于本人（管理员可代操作）
       const actSess = await requireSession();
@@ -1516,7 +1727,9 @@ export default async function (req) {
       const requests = [
         { type: "execute", stmt: { sql: ledgerSql, args: ledgerArgs } },
         { type: "execute", stmt: { sql: "UPDATE users SET points=MAX(0,(SELECT COALESCE(SUM(amount),0) FROM ledger WHERE user_id=?)), updated_at=? WHERE id=? AND EXISTS (SELECT 1 FROM ledger WHERE biz_no=?)", args: [userId, now, userId, bizNo].map(mkArg) } },
-        { type: "execute", stmt: { sql: "SELECT COALESCE(points,0) AS p FROM users WHERE id=?", args: [userId].map(mkArg) } }
+        { type: "execute", stmt: { sql: "SELECT COALESCE(points,0) AS p FROM users WHERE id=?", args: [userId].map(mkArg) } },
+        // 展示用积分流水由服务端同步写入（按 biz_no 幂等），前端不得自行插入
+        { type: "execute", stmt: { sql: "INSERT OR IGNORE INTO points_records (id,user_id,delta,reason,created_at) SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM ledger WHERE biz_no=?)", args: ["plog_" + bizNo, userId, result.delta, result.reason, now, bizNo].map(mkArg) } }
       ];
       const tres = await fetch(TURSO_API, { method:"POST", headers:{ Authorization:"Bearer "+TURSO_TOKEN, "Content-Type":"application/json" }, body:JSON.stringify({ requests }) });
       const td = await tres.json();
@@ -1537,7 +1750,9 @@ export default async function (req) {
     // 所有余额变动必须走这里：先落 ledger 流水（biz_no 幂等），再更新 users.points。
     // 同一 bizNo 重复提交只生效一次，防止重复扣款/加款。
     if (path === "/points" && req.method === "POST") {
-      const body = await req.json();
+      const _badPointsAct = verifyActionName("points:direct");
+      if (_badPointsAct) return jsonResponse({ error: _badPointsAct.error, code: _badPointsAct.code }, 401);
+      const body = await bodyJson();
       const { bizNo, userId, delta, reason, refId, operator } = body;
 
       // 会话校验：必须登录；普通用户只能操作自己的积分
@@ -1628,7 +1843,9 @@ export default async function (req) {
 
     // ========== 余额查询（只能查自己，越权拒绝并记日志） ==========
     if (path === "/balance" && req.method === "POST") {
-      const body = await req.json();
+      const _badBalAct = verifyActionName("balance:get");
+      if (_badBalAct) return jsonResponse({ error: _badBalAct.error, code: _badBalAct.code }, 401);
+      const body = await bodyJson();
       const { userId, viewer } = body;
       if (!userId || typeof userId !== "string" || userId.length > 50) {
         return jsonResponse({ error: "缺少合法 userId" }, 400);
@@ -1640,7 +1857,8 @@ export default async function (req) {
         return jsonResponse({ error: sess.error }, 403);
       }
       const isAdminSession = sess.role === "admin";
-      if (!isAdminSession && (sess.username !== userId || String(viewer) !== String(userId))) {
+      // 身份只认签名令牌，忽略前端传入的 viewer
+      if (!isAdminSession && String(sess.username) !== String(userId)) {
         logAudit("BALANCE_QUERY_BLOCKED", sess.username, "users", userId, "越权查询他人余额被拒绝", "/balance", "", "blocked");
         return jsonResponse({ error: "禁止查询他人余额" }, 403);
       }
@@ -1650,16 +1868,18 @@ export default async function (req) {
         const inner = q.data.results?.[0]?.response?.result || q.data.results?.[0]?.response?.results || q.data;
         if (inner && inner.rows) points = inner.rows[0]?.[0]?.value ?? inner.rows[0]?.[0];
       } catch (e) {}
-      logAudit("BALANCE_QUERY", String(viewer || "anonymous"), "users", userId, "查询自身余额", "/balance", "", "ok");
+      logAudit("BALANCE_QUERY", String(sess.username || "anonymous"), "users", userId, "查询自身余额", "/balance", "", "ok");
       return jsonResponse({ ok: true, points });
     }
 
     // ========== 显式审计日志端点（仅管理员，防止匿名刷日志） ==========
     if (path === "/audit" && req.method === "POST") {
+      const _badAudAct = verifyActionName("audit:write");
+      if (_badAudAct) return jsonResponse({ error: _badAudAct.error, code: _badAudAct.code }, 401);
       const auditSess = await requireSession();
       if (auditSess.error) return jsonResponse({ error: "请先登录" }, 401);
       if (auditSess.role !== "admin") return jsonResponse({ error: "无权写入审计日志" }, 403);
-      const body = await req.json();
+      const body = await bodyJson();
       const { action, targetType, targetId, detail, bizNo } = body;
       if (!action || typeof action !== "string") return jsonResponse({ error: "缺少 action" }, 400);
       logAudit(String(action).slice(0, 80), String(auditSess.username || "admin"), String(targetType || "").slice(0, 60), String(targetId || "").slice(0, 60), String(detail || "").slice(0, 500), "/audit", String(bizNo || "").slice(0, 100), "ok");
@@ -1674,7 +1894,9 @@ export default async function (req) {
 
     // ========== 图片上传（GitHub API） ==========
     if (path === "/upload-image" && req.method === "POST") {
-      const body = await req.json();
+      const _badUpAct = verifyActionName("upload:image");
+      if (_badUpAct) return jsonResponse({ error: _badUpAct.error, code: _badUpAct.code }, 401);
+      const body = await bodyJson();
       const { base64Data } = body;
       let folder = body.folder;
 
@@ -2086,9 +2308,11 @@ export default async function (req) {
 
     // ========== 老用户绑定邮箱（发送验证码） ==========
     if (path === "/oauth/email/bind" && req.method === "POST") {
+      const _badBindAct = verifyActionName("oauth:email:bind");
+      if (_badBindAct) return jsonResponse({ error: _badBindAct.error, code: _badBindAct.code }, 401);
       const bindSess = await requireSession();
       if (bindSess.error) return jsonResponse({ error: bindSess.error }, 401);
-      const body = await req.json();
+      const body = await bodyJson();
       const email = body.email;
       // 只能给自己绑定邮箱，忽略客户端传入的 username，防止给任意账号换绑
       const username = String(bindSess.username || "");
@@ -2151,12 +2375,21 @@ export default async function (req) {
     }
 
     // ========== 老用户绑定邮箱：查询邮箱触发器验证结果 ==========
-    if (path === "/oauth/email/check-bind" && req.method === "GET") {
-      const bindSess = await requireSession();
+    if (path === "/oauth/email/check-bind" && (req.method === "POST" || req.method === "GET")) {
+      let bindSess;
+      let email;
+      if (req.method === "POST") {
+        const _badCbAct = verifyActionName("oauth:email:check-bind");
+        if (_badCbAct) return jsonResponse({ error: _badCbAct.error, code: _badCbAct.code }, 401);
+        bindSess = _verifiedAction.sess;
+        const cb = await bodyJson();
+        email = cb && cb.email;
+      } else {
+        bindSess = await requireSessionHeader();
+        email = new URL(req.url).searchParams.get("email");
+      }
       if (bindSess.error) return jsonResponse({ error: bindSess.error }, 401);
-      const u = new URL(req.url);
       const username = String(bindSess.username || "");
-      const email = u.searchParams.get("email");
       if (!username || !email) return jsonResponse({ error: "缺少参数" }, 400);
       const emailLower = email.toLowerCase();
       const bq = await execTurso("SELECT status FROM email_bindings WHERE username=? AND email=?", [username, emailLower]);
@@ -2167,9 +2400,11 @@ export default async function (req) {
 
     // ========== 老用户绑定邮箱（验证验证码） ==========
     if (path === "/oauth/email/verify-bind" && req.method === "POST") {
+      const _badVbAct = verifyActionName("oauth:email:verify-bind");
+      if (_badVbAct) return jsonResponse({ error: _badVbAct.error, code: _badVbAct.code }, 401);
       const bindSess = await requireSession();
       if (bindSess.error) return jsonResponse({ error: bindSess.error }, 401);
-      const body = await req.json();
+      const body = await bodyJson();
       const email = body.email;
       const code = body.code;
       const username = String(bindSess.username || "");
@@ -2199,7 +2434,7 @@ export default async function (req) {
     // 模式一（code）：直接发送漂亮的 HTML 验证码邮件；
     // 模式二（forward）：邮箱无法自动接收时，引导用户用本人邮箱发送/转发邮件到 yuguoemail@yuconemail.cc.cd，不下发验证码
     if (path === "/oauth/email/register" && req.method === "POST") {
-      const { email, username, password, passwordHash: clientHash, fullName, birthdate, country, province, city, referrer, turnstileToken } = await req.json();
+      const { email, username, password, passwordHash: clientHash, fullName, birthdate, country, province, city, referrer, turnstileToken } = await bodyJson();
       if (!email || !username || !password) return jsonResponse({ error: "缺少必填字段" }, 400);
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return jsonResponse({ error: "邮箱格式不正确" }, 400);
       if (!/^(?=.*[A-Za-z])(?=.*\d).{8,}$/.test(String(password))) return jsonResponse({ error: "密码至少 8 位，且必须同时包含字母和数字" }, 400);
@@ -2290,7 +2525,7 @@ export default async function (req) {
 
     // ========== 直接验证码校验（用户在邮箱收到码后填入前端） ==========
     if (path === "/oauth/email/verify-code" && req.method === "POST") {
-      const { email, code } = await req.json();
+      const { email, code } = await bodyJson();
       if (!email || !code) return jsonResponse({ error: "缺少 email 或 code 参数" }, 400);
       const emailLower = email.toLowerCase();
       const now = new Date().toISOString();
@@ -2379,7 +2614,7 @@ export default async function (req) {
 
     // ========== Email 魔法链接验证 ==========
     if (path === "/oauth/email/verify" && req.method === "POST") {
-      const { token, email, code } = await req.json();
+      const { token, email, code } = await bodyJson();
       const verifyToken = code || token;
       if (!verifyToken || !email) return jsonResponse({ error: "缺少验证码或 email 参数" }, 400);
 
@@ -2476,7 +2711,7 @@ export default async function (req) {
 
     // ========== 验证 OAuth Token ==========
     if (path === "/verify-oauth-token" && req.method === "POST") {
-      const body = await req.json();
+      const body = await bodyJson();
       const { token } = body;
       if (!token) return jsonResponse({ error: "缺少 token 参数" }, 400);
 

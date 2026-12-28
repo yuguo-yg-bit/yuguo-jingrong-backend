@@ -4,6 +4,8 @@
 // 前端通过 /game 端点调用
 // ============================================================
 
+import { verifyActionEnvelope } from "./security/core.js";
+
 export default async function (req) {
   // 同进程内调用主代理（校验会话等）；也可用 MAIN_PROXY 环境变量覆盖
   const MAIN_PROXY = String(process.env.MAIN_PROXY || ("http://127.0.0.1:" + (process.env.PORT || 8080))).replace(/\/+$/, "");
@@ -47,6 +49,23 @@ export default async function (req) {
 
     if (path === "/health") {
       return jsonResponse({ ok:true, time:new Date().toISOString() });
+    }
+
+    // ========== 请求体解析 + 动作令牌/请求签名验证 ==========
+    let _gBody = null;
+    let _gVerified = null;
+    if (req.method === "POST") {
+      try { _gBody = await req.json(); } catch (e) { _gBody = null; }
+      if (_gBody && typeof _gBody === "object"
+          && _gBody.action !== undefined && _gBody.token !== undefined
+          && _gBody.userHash !== undefined && _gBody.sign !== undefined) {
+        const _vr = await verifyActionEnvelope(_gBody);
+        if (!_vr.ok) {
+          return jsonResponse({ error: _vr.error, code: _vr.code || "ACTION_INVALID", tokenExpired: _vr.code === "ACTION_TOKEN_EXPIRED" || _vr.code === "ACTION_TOKEN_INVALID" }, _vr.status || 401);
+        }
+        _gVerified = _vr;
+        _gBody = _vr.payload;
+      }
     }
 
     // ========== 会话校验 ==========
@@ -185,13 +204,16 @@ export default async function (req) {
 
     // ========== 游戏引擎 ==========
     if (path === "/game" && req.method === "POST") {
-      const body = await req.json();
+      const body = _gBody || {};
       const { action, userId } = body;
       if (!userId || typeof userId !== "string" || userId.length > 50) {
         return jsonResponse({ error:"缺少合法 userId" }, 400);
       }
-      const sess = await requireSession();
-      if (sess.error) return jsonResponse({ error:sess.error }, 403);
+      if (!_gVerified) return jsonResponse({ error:"缺少动作令牌与请求签名，请重新登录", code:"ACTION_REQUIRED" }, 401);
+      if (_gVerified.action !== ("game:" + String(action || ""))) {
+        return jsonResponse({ error:"动作与请求签名不匹配", code:"ACTION_MISMATCH" }, 403);
+      }
+      const sess = _gVerified.sess;
       if (sess.role !== "admin" && sess.username !== userId) {
         return jsonResponse({ error:"禁止操作他人游戏数据" }, 403);
       }
@@ -575,7 +597,10 @@ export default async function (req) {
 
     // ========== 访客农场（无需登录，只读） ==========
     if (path === "/visit" && req.method === "POST") {
-      var vbody = await req.json();
+      var vbody = _gBody || {};
+      if (_gVerified && _gVerified.action !== "visit:farm") {
+        return jsonResponse({ error:"动作与请求签名不匹配", code:"ACTION_MISMATCH" }, 403);
+      }
       var vuid = vbody.targetUserId;
       if (!vuid || typeof vuid !== "string" || vuid.length > 50) {
         return jsonResponse({ error:"缺少合法 targetUserId" }, 400);
@@ -588,10 +613,14 @@ export default async function (req) {
 
     // ========== 社区互动：点赞（得先登录） ==========
     if (path === "/community" && req.method === "POST") {
-      var cbody = await req.json();
+      var cbody = _gBody || {};
       var cAction = cbody.action;
-      var csess = await requireSession();
-      if (csess.error) return jsonResponse({ error:csess.error }, 403);
+      if (!_gVerified) return jsonResponse({ error:"缺少动作令牌与请求签名，请重新登录", code:"ACTION_REQUIRED" }, 401);
+      if (_gVerified.action !== ("community:" + String(cAction || ""))) {
+        return jsonResponse({ error:"动作与请求签名不匹配", code:"ACTION_MISMATCH" }, 403);
+      }
+      var csess = _gVerified.sess;
+      if (!csess || !csess.username) return jsonResponse({ error:"会话无效" }, 401);
 
       // 切换点赞
       if (cAction === "toggle_like") {
