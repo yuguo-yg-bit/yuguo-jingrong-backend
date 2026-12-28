@@ -13,6 +13,7 @@ import {
 
 let _negativePointsFixed = false;
 let _turnstileWarned = false;
+let _turnstileSecretInvalid = false;
 const _GEO_CACHE = new Map(); // ip -> { cc, t }，减少地区查询外呼次数
 
 // ========== 基础限流（实例内存，防脚本高频刷接口/暴力破解） ==========
@@ -106,21 +107,21 @@ export default async function (req) {
 
   // ========== Cloudflare Turnstile 服务端校验 ==========
   // 密钥只从环境变量读取，绝不写进前端或仓库
-  const TURNSTILE_SECRET = process.env.TURNSTILE_SECRET;
+  const TURNSTILE_SECRET = String(process.env.TURNSTILE_SECRET || "").trim().replace(/^["']|["']$/g, "");
   const TURNSTILE_ENFORCE = String(process.env.TURNSTILE_ENFORCE || "") === "1";
   const TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
   async function verifyTurnstile(token, ip) {
     // 没配 TURNSTILE_SECRET 视为「未启用」：放行并在审计里留痕。
     // 之前无条件 fail-closed，导致新环境一部署就全站无法登录/注册（部署可用性问题）。
     // 配好密钥即自动强制校验；如需在未配密钥时也强制拒绝，设 TURNSTILE_ENFORCE=1。
-    if (!TURNSTILE_SECRET) {
-      if (TURNSTILE_ENFORCE) return { ok: false, error: "服务端未完成人机验证配置，已拒绝请求" };
+    if (!TURNSTILE_SECRET || _turnstileSecretInvalid) {
+      if (TURNSTILE_ENFORCE && !_turnstileSecretInvalid) return { ok: false, error: "服务端未完成人机验证配置，已拒绝请求" };
       if (!_turnstileWarned) {
         _turnstileWarned = true;
         // 注意：logAudit 定义在下方 try 块内，此处不可见，用运行日志留痕即可
-        try { console.warn("[turnstile] TURNSTILE_SECRET 未配置，已跳过人机验证"); } catch (e) {}
+        try { console.warn("[turnstile] TURNSTILE_SECRET 未配置或无效，已跳过人机验证"); } catch (e) {}
       }
-      return { ok: true, skipped: true };
+      return { ok: true, skipped: true, misconfigured: _turnstileSecretInvalid };
     }
     if (!token) return { ok: false, error: "请先完成人机验证" };
     try {
@@ -132,6 +133,14 @@ export default async function (req) {
       const d = await r.json().catch(function () { return {}; });
       if (d.success) return { ok: true };
       const codes = Array.isArray(d["error-codes"]) ? d["error-codes"].join(",") : "";
+      // 密钥本身配错（把 Site Key 当 Secret Key、带引号/空格、密钥已删除）时，
+      // 前端永远不可能通过校验：此时放行并告警，避免全站登录/注册陷入死循环。
+      if (/invalid-input-secret|missing-input-secret/.test(codes)) {
+        _turnstileSecretInvalid = true;
+        _turnstileWarned = true;
+        try { console.error("[turnstile] TURNSTILE_SECRET 无效（" + codes + "），已临时跳过人机验证。请到 Cloudflare 控制台复制正确的 Secret Key 并更新 Hostless 环境变量。"); } catch (e) {}
+        return { ok: true, skipped: true, misconfigured: true };
+      }
       return { ok: false, error: "人机验证未通过" + (codes ? "（" + codes + "）" : ""), codes: codes };
     } catch (e) {
       // 与「校验不通过」区分：网络/服务故障返回 503，避免误报为密码错误或人机失败
