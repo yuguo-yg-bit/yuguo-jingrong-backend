@@ -15,6 +15,7 @@ let _negativePointsFixed = false;
 let _turnstileWarned = false;
 let _turnstileSecretInvalid = false;
 const _GEO_CACHE = new Map(); // ip -> { cc, t }，减少地区查询外呼次数
+let _schemaEnsurePromise = null; // 表结构自愈只跑一次（此前每个请求都要串行等 13 次 Turso 往返）
 
 // ========== 基础限流（实例内存，防脚本高频刷接口/暴力破解） ==========
 const _IP_BUCKETS = new Map();   // ip -> { start, count }
@@ -87,22 +88,52 @@ export default async function (req) {
     return ALLOW_ORIGINS[0];
   }
 
-  function jsonResponse(data, status = 200) {
+  function baseResponseHeaders(extraHeaders) {
     const origin = req.headers.get("origin") || "";
+    const headers = {
+      ...SECURITY_HEADERS,
+      ...getCorsHeaders(origin),
+      "Content-Type": "application/json",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer",
+      "Permissions-Policy": "geolocation=(), camera=(), microphone=()",
+      "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+      "Cache-Control": "no-store",
+    };
+    if (extraHeaders) Object.assign(headers, extraHeaders);
+    return headers;
+  }
+
+  function jsonResponse(data, status = 200, extraHeaders) {
     return new Response(JSON.stringify(data), {
       status,
-      headers: {
-        ...SECURITY_HEADERS,
-        ...getCorsHeaders(origin),
-        "Content-Type": "application/json",
-        "X-Content-Type-Options": "nosniff",
-        "X-Frame-Options": "DENY",
-        "Referrer-Policy": "no-referrer",
-        "Permissions-Policy": "geolocation=(), camera=(), microphone=()",
-        "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
-        "Cache-Control": "no-store",
-      },
+      headers: baseResponseHeaders(extraHeaders),
     });
+  }
+
+  // ========== ETag 条件缓存（只读接口） ==========
+  // 仅在签名校验、身份与对象级授权全部通过后调用；ETag 作用域包含用户/角色，
+  // 命中 If-None-Match 时返回 304（无 body），客户端复用本地缓存。
+  async function etagResponse(data, scope) {
+    const body = JSON.stringify(data);
+    const digest = (await sha256Hex(String(scope || "") + "|" + body)).slice(0, 24);
+    const etag = '"' + digest + '"';
+    const inmRaw = String(req.headers.get("if-none-match") || "");
+    const matched = inmRaw.split(",").some(function (part) {
+      let v = part.trim();
+      if (v.indexOf("W/") === 0) v = v.slice(2).trim();
+      return v === etag;
+    });
+    const headers = baseResponseHeaders({
+      "ETag": etag,
+      "Cache-Control": "private, no-cache",
+    });
+    if (matched) {
+      delete headers["Content-Type"];
+      return new Response(null, { status: 304, headers });
+    }
+    return new Response(body, { status: 200, headers });
   }
 
   // ========== Cloudflare Turnstile 服务端校验 ==========
@@ -258,20 +289,30 @@ export default async function (req) {
       return jsonResponse({ country: cc || "UNKNOWN" });
     }
 
-    try { await execTurso("CREATE TABLE IF NOT EXISTS oauth_tokens (token TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at INTEGER DEFAULT 0, created_at TEXT, last_used_at TEXT)", []); } catch (e) {}
-    try { await execTurso("ALTER TABLE oauth_tokens ADD COLUMN last_used_at TEXT DEFAULT ''", []); } catch (e) {}
-    try { await execTurso("ALTER TABLE users ADD COLUMN email TEXT DEFAULT ''", []); } catch (e) {}
-    try { await execTurso("ALTER TABLE registrations ADD COLUMN email TEXT DEFAULT ''", []); } catch (e) {}
-    // 表结构自愈（原由前端在每次加载时执行，现收归服务端）
-    try { await execTurso("ALTER TABLE users ADD COLUMN frozen INTEGER DEFAULT 0", []); } catch (e) {}
-    try { await execTurso("ALTER TABLE user_levels ADD COLUMN theme TEXT DEFAULT 'default'", []); } catch (e) {}
-    try { await execTurso("ALTER TABLE user_levels ADD COLUMN avatar_frame TEXT DEFAULT 'none'", []); } catch (e) {}
-    try { await execTurso("ALTER TABLE user_levels ADD COLUMN bio TEXT DEFAULT ''", []); } catch (e) {}
-    try { await execTurso("ALTER TABLE user_levels ADD COLUMN location TEXT DEFAULT ''", []); } catch (e) {}
-    try { await execTurso("ALTER TABLE user_levels ADD COLUMN joined_at TEXT DEFAULT ''", []); } catch (e) {}
-    try { await execTurso("ALTER TABLE user_levels ADD COLUMN cover TEXT DEFAULT ''", []); } catch (e) {}
-    try { await execTurso("ALTER TABLE user_levels ADD COLUMN last_wheel_free TEXT DEFAULT ''", []); } catch (e) {}
-    try { await execTurso("ALTER TABLE user_levels ADD COLUMN discount_backup TEXT DEFAULT '[]'", []); } catch (e) {}
+    // 表结构自愈：每个进程只执行一次，且并行执行。
+    // 原实现每个 API 请求都串行 await 13 次 Turso 往返，是页面加载慢的主因之一。
+    if (!_schemaEnsurePromise) {
+      const schemaTasks = [
+        "CREATE TABLE IF NOT EXISTS oauth_tokens (token TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at INTEGER DEFAULT 0, created_at TEXT, last_used_at TEXT)",
+        "ALTER TABLE oauth_tokens ADD COLUMN last_used_at TEXT DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN email TEXT DEFAULT ''",
+        "ALTER TABLE registrations ADD COLUMN email TEXT DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN frozen INTEGER DEFAULT 0",
+        "ALTER TABLE user_levels ADD COLUMN theme TEXT DEFAULT 'default'",
+        "ALTER TABLE user_levels ADD COLUMN avatar_frame TEXT DEFAULT 'none'",
+        "ALTER TABLE user_levels ADD COLUMN bio TEXT DEFAULT ''",
+        "ALTER TABLE user_levels ADD COLUMN location TEXT DEFAULT ''",
+        "ALTER TABLE user_levels ADD COLUMN joined_at TEXT DEFAULT ''",
+        "ALTER TABLE user_levels ADD COLUMN cover TEXT DEFAULT ''",
+        "ALTER TABLE user_levels ADD COLUMN last_wheel_free TEXT DEFAULT ''",
+        "ALTER TABLE user_levels ADD COLUMN discount_backup TEXT DEFAULT '[]'",
+      ];
+      _schemaEnsurePromise = Promise.allSettled(schemaTasks.map(function (sql) {
+        return execTurso(sql, []);
+      }));
+      _schemaEnsurePromise.catch(function () {});
+    }
+    try { await _schemaEnsurePromise; } catch (e) {}
 
     // ========== 密码哈希：PBKDF2-HMAC-SHA256 ==========
     // 原实现是单轮 SHA-256(SALT + 密码)，且 SALT 硬编码在公开仓库里：
@@ -1039,6 +1080,7 @@ export default async function (req) {
         const inner = result.response?.result || result.response?.results || result;
         if (/^\s*SELECT\b/i.test(def.sql)) {
           const { columns, rows } = unwrapTurso(inner.cols || inner.columns, inner.rows);
+          const etagScope = "db:" + opName + ":" + String(sess.username || "") + ":" + String(sess.role || "");
           if (Array.isArray(def.strip) && def.strip.length) {
             const keep = [];
             const keepIdx = [];
@@ -1046,9 +1088,9 @@ export default async function (req) {
               if (def.strip.indexOf(c) === -1) { keep.push(c); keepIdx.push(ci); }
             });
             const masked = rows.map(function (r) { return keepIdx.map(function (ci) { return r[ci]; }); });
-            return jsonResponse({ ok: true, columns: keep, rows: masked, rowCount: masked.length });
+            return etagResponse({ ok: true, columns: keep, rows: masked, rowCount: masked.length }, etagScope);
           }
-          return jsonResponse({ ok: true, columns: columns, rows: rows, rowCount: rows.length });
+          return etagResponse({ ok: true, columns: columns, rows: rows, rowCount: rows.length }, etagScope);
         }
         return jsonResponse({ ok: true, affectedRowCount: inner.rows_affected ?? inner.row_count ?? inner.rows_written ?? 0 });
       } catch (e) {
@@ -1878,7 +1920,7 @@ export default async function (req) {
         if (inner && inner.rows) points = inner.rows[0]?.[0]?.value ?? inner.rows[0]?.[0];
       } catch (e) {}
       logAudit("BALANCE_QUERY", String(sess.username || "anonymous"), "users", userId, "查询自身余额", "/balance", "", "ok");
-      return jsonResponse({ ok: true, points });
+      return etagResponse({ ok: true, points }, "balance:" + String(sess.username || "") + ":" + String(sess.role || ""));
     }
 
     // ========== 显式审计日志端点（仅管理员，防止匿名刷日志） ==========
