@@ -2521,11 +2521,11 @@ export default async function (req) {
       return jsonResponse({ verified: true, message: "邮箱绑定成功" });
     }
 
-    // ========== Email 注册 + 验证码 ==========
-    // 注册：生成 6 位验证码，存入 email_verifications
-    // 模式一（code）：直接发送漂亮的 HTML 验证码邮件；
-    // 模式二（forward）：邮箱无法自动接收时，引导用户用本人邮箱发送/转发邮件到 yuguoemail@yuconemail.cc.cd，不下发验证码
-    if (path === "/oauth/email/register" && req.method === "POST") {
+    // ========== 人工审核注册申请 ==========
+    // 注册已关闭邮箱验证码 / 转发邮件降级验证，只接受「人工审核申请」：
+    // 校验信息后写入 pending 状态的 registrations + users，等待管理员审核；
+    // 不发任何邮件、不下发验证码，也不签发登录 token。
+    if (path === "/oauth/email/apply" && req.method === "POST") {
       const { email, username, password, passwordHash: clientHash, fullName, birthdate, country, province, city, referrer, turnstileToken } = await bodyJson();
       if (!email || !username || !password) return jsonResponse({ error: "缺少必填字段" }, 400);
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return jsonResponse({ error: "邮箱格式不正确" }, 400);
@@ -2535,16 +2535,15 @@ export default async function (req) {
         return jsonResponse({ error: "用户名只能包含中文、字母、数字、下划线、短横，长度 2-20" }, 400);
       }
 
-      // 人机验证（防止脚本批量注册 / 刷邮件）
+      // 人机验证（防止脚本批量提交注册申请）
       const { ip: regIp } = getClientInfo();
       const tsr = await verifyTurnstile(turnstileToken, regIp);
       if (!tsr.ok) return jsonResponse({ error: tsr.error, turnstileFailed: !tsr.unavailable }, tsr.unavailable ? 503 : 403);
 
       const emailLower = email.toLowerCase();
       const now = new Date().toISOString();
-      const code = String(Math.floor(100000 + Math.random() * 900000));
 
-      // 优先使用前端传来的密码哈希（与登录接口一致），确保注册后能正常登录
+      // 优先使用前端传来的密码哈希（与登录接口一致），确保审核通过后能正常登录
       const passwordHash = (clientHash && String(clientHash).startsWith("sha256$"))
         ? clientHash
         : await hashPassword(password);
@@ -2555,158 +2554,36 @@ export default async function (req) {
       const { data: regCheck } = await execTurso("SELECT id FROM registrations WHERE username=?", [username]);
       if (regCheck.results?.[0]?.response?.result?.rows?.length > 0) return jsonResponse({ error: "该用户名已被使用" }, 400);
 
-      // 检查邮箱是否已被注册
+      // 检查邮箱是否已被注册或已提交申请
       const { data: emailCheck } = await execTurso("SELECT id FROM users WHERE oauth_id=?", [emailLower]);
       if (emailCheck.results?.[0]?.response?.result?.rows?.length > 0) return jsonResponse({ error: "该邮箱已被注册" }, 400);
+      const { data: emailRegCheck } = await execTurso("SELECT id FROM registrations WHERE oauth_email=? OR email=?", [emailLower, emailLower]);
+      if (emailRegCheck.results?.[0]?.response?.result?.rows?.length > 0) return jsonResponse({ error: "该邮箱已注册或已提交注册申请" }, 400);
 
-      await execTurso(
-        "INSERT OR REPLACE INTO email_verifications (email, username, password_hash, full_name, birthdate, country, province, city, referrer, code, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        [emailLower, username, passwordHash, fullName || "", birthdate || "", country || "", province || "", city || "", referrer || "", code, "pending", now]
-      );
-
-      // 两种投递模式：
-      //   code    = 直接发送 6 位验证码邮件（好看 HTML，不附带任何转发提示）
-      //   forward = 邮箱无法自动接收（微软系等），降级为用户用本人邮箱转发/发送完成验证，不下发验证码
-      let mode = "forward";
-      let mailSent = false;
-      let mailError = null;
-      const skipMailtrap = isMicrosoftEmail(emailLower);
-      if (!skipMailtrap && MAILTRAP_TOKEN) {
-        try {
-          await sendVerifyMail(
-            emailLower,
-            "玉国金融 - 邮箱验证码 " + code,
-            buildCodeEmail(code, username, "注册验证码"),
-            "您的玉国金融验证码是：" + code + "\n\n30 分钟内有效，请勿转发给他人。"
-          );
-          mode = "code";
-          mailSent = true;
-        } catch (e) {
-          // 不向前端暴露邮件服务商内部错误
-          mailError = "邮件发送失败，请稍后重试或使用转发验证";
-        }
-      } else if (skipMailtrap) {
-        mailError = "该邮箱域名暂不支持自动投递，已自动切换为转发验证模式";
-      }
-
-      // 转发模式：尝试把「转发说明」邮件发给用户（不含验证码）；投递不了也不影响页面手动验证
-      if (mode === "forward" && !skipMailtrap && MAILTRAP_TOKEN) {
-        try {
-          await sendVerifyMail(
-            emailLower,
-            "玉国金融 - 请转发此邮件完成邮箱验证",
-            buildForwardEmail(username, emailLower),
-            buildForwardEmailText(emailLower)
-          );
-        } catch (e) { /* 忽略，页面会引导手动发送 */ }
-      }
-
-      return jsonResponse({
-        ok: true,
-        mode: mode,
-        email: emailLower,
-        forwardTo: FORWARD_MAILBOX,
-        mailSent: mailSent,
-        mailError: mailError,
-        skipMailtrap: skipMailtrap || false,
-        message: mode === "code"
-          ? "验证码已发送到您的邮箱"
-          : "请用您的邮箱发送验证邮件到 " + FORWARD_MAILBOX
-      });
-    }
-
-    // ========== 直接验证码校验（用户在邮箱收到码后填入前端） ==========
-    if (path === "/oauth/email/verify-code" && req.method === "POST") {
-      const { email, code } = await bodyJson();
-      if (!email || !code) return jsonResponse({ error: "缺少 email 或 code 参数" }, 400);
-      const emailLower = email.toLowerCase();
-      const now = new Date().toISOString();
-
-      const { data: verData } = await execTurso(
-        "SELECT username, password_hash, full_name, birthdate, country, province, city, referrer, created_at FROM email_verifications WHERE email=? AND code=? AND status='pending'",
-        [emailLower, code]
-      );
-      const vrows = verData.results?.[0]?.response?.result?.rows || [];
-      if (vrows.length === 0) return jsonResponse({ verified: false, error: "验证码错误或已过期" });
-
-      const row = vrows[0];
-      // 验证码 30 分钟内有效，过期需重新发送
-      const createdAt = row[8]?.value || row[8] || "";
-      if (createdAt && (Date.now() - new Date(createdAt).getTime()) > 30 * 60 * 1000) {
-        return jsonResponse({ verified: false, error: "验证码已过期，请重新发送" });
-      }
-      const gv = function(cell) {
-        return cell !== null && typeof cell === "object" && "value" in cell ? cell.value : cell;
-      };
-      const username = gv(row[0]);
-      const passwordHash = gv(row[1]);
-      const fullName = gv(row[2]);
-      const birthdate = gv(row[3]);
-      const country = gv(row[4]);
-      const province = gv(row[5]);
-      const city = gv(row[6]);
-      const referrer = gv(row[7]);
       const regId = crypto.randomUUID ? crypto.randomUUID() : (Date.now().toString(36) + Math.random().toString(36).substring(2,15));
-
-      // 防用户名撞库：若该用户名已被其他邮箱占用，拒绝写入（避免 INSERT OR REPLACE 覆盖他人账号）
-      const dupUq = await execTurso("SELECT id FROM registrations WHERE username=? AND (email<>? OR oauth_id<>?) LIMIT 1", [username, emailLower, emailLower]);
-      const dupRows = dupUq.data?.results?.[0]?.response?.result?.rows || dupUq.data?.results?.[0]?.response?.results?.rows || [];
-      if (dupRows.length > 0) return jsonResponse({ verified: false, error: "该用户名已被使用，请更换用户名重新注册" });
-
-      // 标记验证通过
-      await execTurso("UPDATE email_verifications SET status='verified', verified_at=? WHERE email=?", [now, emailLower]);
-
-      // 写入 registrations（需管理员审核，不再自动放行）
       await execTurso(
         "INSERT OR REPLACE INTO registrations (id, username, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, oauth_email, email, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [regId, username, passwordHash, fullName, birthdate, country, province, city, referrer, "pending", "email", emailLower, emailLower, emailLower, now]
+        [regId, username, passwordHash, fullName || "", birthdate || "", country || "", province || "", city || "", referrer || "", "pending", "email", emailLower, emailLower, emailLower, now]
       );
 
-      // 写入 users（待管理员审核）
       await execTurso(
         "INSERT INTO users (id, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, email, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET oauth_provider=EXCLUDED.oauth_provider, oauth_id=EXCLUDED.oauth_id, email=EXCLUDED.email, updated_at=EXCLUDED.updated_at",
-        [username, passwordHash, fullName, birthdate, country, province, city, referrer, "pending", "email", emailLower, emailLower, now, now]
+        [username, passwordHash, fullName || "", birthdate || "", country || "", province || "", city || "", referrer || "", "pending", "email", emailLower, emailLower, now, now]
       );
 
-      // 不再自动签发登录 token，等待管理员审核通过后使用密码登录
+      // 不签发登录 token，等待管理员审核通过后使用注册密码登录
       return jsonResponse({
-        verified: true, pendingReview: true, needReview: true, username: username,
-        message: "邮箱验证通过，注册申请已提交，请等待管理员审核通过后登录"
+        ok: true, pendingReview: true, needReview: true, username: username, email: emailLower,
+        message: "注册申请已提交，请等待管理员审核通过后登录"
       });
     }
 
-    // 轮询：检查邮箱是否已验证通过（降级场景：邮箱触发器验证）
+    // ========== 旧邮箱验证注册（验证码 / 转发降级）已关闭 ==========
+    if ((path === "/oauth/email/register" || path === "/oauth/email/verify-code") && req.method === "POST") {
+      return jsonResponse({ error: "邮箱验证注册已关闭，请直接提交注册申请等待管理员审核", code: "EMAIL_REG_CLOSED" }, 410);
+    }
     if (path === "/oauth/email/check-register" && req.method === "GET") {
-      const email = new URL(req.url).searchParams.get("email");
-      if (!email) return jsonResponse({ error: "缺少 email 参数" }, 400);
-      const emailLower = email.toLowerCase();
-      const now = new Date().toISOString();
-
-      const { data: verData } = await execTurso(
-        "SELECT status, username, created_at FROM email_verifications WHERE email=?",
-        [emailLower]
-      );
-      const vrows = verData.results?.[0]?.response?.result?.rows || [];
-      if (vrows.length === 0) return jsonResponse({ verified: false, error: "未找到注册记录" });
-
-      // 老用户：如果在 users 表中存在且已审核，直接返回已验证
-      const status = (vrows[0][0]?.value || vrows[0][0] || "");
-      if (status === "verified") {
-        const uname = (vrows[0][1]?.value || vrows[0][1] || "");
-        // 安全：该接口匿名可访问，绝不能凭邮箱直接下发登录 Token
-        // 注册需管理员审核：通过后才可使用注册密码走 /login 正常登录
-        let regStatus = "";
-        try {
-          const { data: regQ } = await execTurso("SELECT review_status FROM registrations WHERE username=? LIMIT 1", [uname]);
-          const regRows = regQ.results?.[0]?.response?.result?.rows || [];
-          regStatus = String(regRows[0]?.[0]?.value ?? regRows[0]?.[0] ?? "");
-        } catch (e) {}
-        if (regStatus === "approved") {
-          return jsonResponse({ verified: true, username: uname, needLogin: true, message: "邮箱已验证，请使用密码登录" });
-        }
-        return jsonResponse({ verified: true, pendingReview: true, username: uname, message: "注册申请已提交，请等待管理员审核通过后登录" });
-      }
-      return jsonResponse({ verified: false, status: "pending" });
+      return jsonResponse({ error: "邮箱验证注册已关闭，请直接提交注册申请等待管理员审核", code: "EMAIL_REG_CLOSED" }, 410);
     }
 
     // ========== Email 魔法链接验证 ==========
