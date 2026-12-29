@@ -1219,11 +1219,13 @@ export default async function (req) {
         return jsonResponse({ error: "该账号尝试过于频繁，请稍后再试" }, 429);
       }
 
-      // 人机验证（登录接口全量校验，管理员同样需要）
-      const tsr = await verifyTurnstile(body.turnstileToken, ip);
-      if (!tsr.ok) {
-        logAudit("LOGIN_TURNSTILE_FAILED", username, "sessions", "", tsr.error || "人机验证失败", "/login", "", "fail");
-        return jsonResponse({ error: tsr.error, turnstileFailed: !tsr.unavailable }, tsr.unavailable ? 503 : 403);
+      // 人机验证（普通用户登录校验；管理员使用独立登录页，不做人机验证）
+      if (!isAdmin) {
+        const tsr = await verifyTurnstile(body.turnstileToken, ip);
+        if (!tsr.ok) {
+          logAudit("LOGIN_TURNSTILE_FAILED", username, "sessions", "", tsr.error || "人机验证失败", "/login", "", "fail");
+          return jsonResponse({ error: tsr.error, turnstileFailed: !tsr.unavailable }, tsr.unavailable ? 503 : 403);
+        }
       }
 
       let valid = false;

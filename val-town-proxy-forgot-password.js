@@ -148,15 +148,7 @@ export default async function (req) {
       if (!email) return jsonResponse({ error: "缺少邮箱地址" }, 400);
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return jsonResponse({ error: "邮箱格式不正确" }, 400);
 
-      const h = req.headers || {};
-      let ip = h.get("cf-connecting-ip") || h.get("x-real-ip") || h.get("x-forwarded-for") || "";
-      if (ip.indexOf(",") > -1) ip = ip.split(",")[0].trim();
-      const tsr = await verifyTurnstile(turnstileToken, ip);
-      if (!tsr.ok) {
-        logAudit("FORGOT_PWD_TURNSTILE_FAILED", email.toLowerCase(), "users", "", tsr.error || "人机验证失败", "/oauth/email/forgot-password", "", "fail");
-        return jsonResponse({ error: tsr.error, turnstileFailed: true }, 403);
-      }
-
+      // 忘记密码不再强制人机验证（重置码仅发送到已审核账号邮箱，避免 Turnstile 配置异常/重发无令牌导致无法重置）
       const emailLower = email.toLowerCase();
       const now = new Date().toISOString();
 
@@ -322,11 +314,7 @@ export default async function (req) {
         return jsonResponse({ error: "验证码已过期，请重新获取" }, 400);
       }
 
-      const passwordHash = (newPasswordHash && String(newPasswordHash).startsWith("sha256$"))
-        ? newPasswordHash
-        : await hashPassword(newPassword);
-
-      // 先取出用户名，用于重置后强制回收旧会话
+      // 先取出用户名，用于重置后强制回收旧会话，并作为密码哈希盐
       let resetUsername = "";
       try {
         const { data: uData } = await execTurso(
@@ -336,6 +324,20 @@ export default async function (req) {
         const urows = uData.results?.[0]?.response?.result?.rows || [];
         if (urows.length > 0) resetUsername = String(urows[0][0]?.value ?? urows[0][0] ?? "");
       } catch (e) {}
+
+      // 与登录接口保持同一套哈希口径（以用户名为盐）；
+      // 旧实现用邮箱做盐，重置后用用户名登录会一直提示密码错误（表现为忘记密码死循环）
+      let passwordHash;
+      if (resetUsername) {
+        const enc = new TextEncoder();
+        const buf = await crypto.subtle.digest("SHA-256", enc.encode("jit_salt_2026#" + resetUsername + "#" + newPassword));
+        const hex = Array.from(new Uint8Array(buf)).map(function(b) { return b.toString(16).padStart(2, "0"); }).join("");
+        passwordHash = "sha256$" + hex;
+      } else {
+        passwordHash = (newPasswordHash && String(newPasswordHash).startsWith("sha256$"))
+          ? newPasswordHash
+          : await hashPassword(newPassword);
+      }
 
       // registrations 表没有 updated_at 列（见 turso-schema.sql），只更新密码
       await execTurso(
