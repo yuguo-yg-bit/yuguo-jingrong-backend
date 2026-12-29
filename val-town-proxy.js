@@ -1009,9 +1009,12 @@ export default async function (req) {
       if (sess.role !== "admin") {
         if (def.owner !== undefined) {
           const ownerVal = String(params[def.owner] === undefined ? "" : params[def.owner]);
-          const anonOk = sess.role === "anon" && ownerVal === "匿名";
-          // 匿名留言板：登录用户同样可以访问「匿名」公共频道
-          const sharedAnonOk = def.allowAnonChannel && ownerVal === "匿名";
+          // 匿名访客通道：旧共享「匿名」频道兼容保留；新访客使用本机独立地址 访客_<随机十六进制>，
+          // 每个设备的对话互相隔离（管理员仍可在后台看到全部访客会话）。
+          const isGuestChannel = def.allowAnonChannel && /^访客_[a-f0-9]{16,32}$/.test(ownerVal);
+          const anonOk = sess.role === "anon" && (ownerVal === "匿名" || isGuestChannel);
+          // 匿名留言板：登录用户也可使用共享「匿名」频道或本机访客地址（随机地址本身即访问凭证）
+          const sharedAnonOk = def.allowAnonChannel && (ownerVal === "匿名" || isGuestChannel);
           if (!anonOk && !sharedAnonOk && ownerVal !== String(sess.username)) {
             logAudit("DB_FORBIDDEN_OWNER", sess.username, "", "", "越权访问 " + opName, "/db", "", "blocked");
             return jsonResponse({ error: "无权访问他人数据" }, 403);
