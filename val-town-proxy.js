@@ -32,6 +32,42 @@ function clientIpOf(req) {
   return ip || "unknown";
 }
 
+// 解析请求来源国家码：优先平台注入头，再用公共 IP 库兜底（10 分钟内存缓存）
+async function resolveCountryCode(req) {
+  const gh = req.headers || {};
+  let cc = String(
+    gh.get("cf-ipcountry") || gh.get("x-vercel-ip-country") || gh.get("x-country-code") || ""
+  ).toUpperCase();
+  if (cc === "XX" || cc === "T1") cc = "";
+  const gip = clientIpOf(req);
+  const cachedGeo = _GEO_CACHE.get(gip);
+  if (!cc && cachedGeo && Date.now() - cachedGeo.t < 10 * 60 * 1000) cc = cachedGeo.cc;
+  const isPrivate = !gip || gip === "unknown" || /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|::1|fc|fd)/i.test(gip);
+  if (!cc && !isPrivate) {
+    const makeSig = function () {
+      return (typeof AbortSignal !== "undefined" && AbortSignal.timeout)
+        ? AbortSignal.timeout(3000) : undefined;
+    };
+    try {
+      const gr = await fetch("https://api.country.is/" + encodeURIComponent(gip), { signal: makeSig() });
+      const gd = await gr.json().catch(function () { return {}; });
+      cc = String(gd.country || "").toUpperCase();
+    } catch (e) {}
+    if (!cc) {
+      try {
+        const gr2 = await fetch("https://ipapi.co/" + encodeURIComponent(gip) + "/country/", { signal: makeSig() });
+        const gt = String(await gr2.text()).trim().toUpperCase();
+        if (/^[A-Z]{2}$/.test(gt)) cc = gt;
+      } catch (e) {}
+    }
+    if (cc) {
+      if (_GEO_CACHE.size > 5000) _GEO_CACHE.clear();
+      _GEO_CACHE.set(gip, { cc: cc, t: Date.now() });
+    }
+  }
+  return cc || "UNKNOWN";
+}
+
 function rateLimited(ip) {
   const now = Date.now();
   const rec = _IP_BUCKETS.get(ip);
@@ -255,38 +291,8 @@ export default async function (req) {
     }
 
     // ========== 国家/地区判断（用于地区限制） ==========
-    // 优先读平台注入的国家码；拿不到再用公共 IP 库兜底（带 10 分钟内存缓存）。
     if (path === "/geo") {
-      const gh = req.headers || {};
-      let cc = String(
-        gh.get("cf-ipcountry") || gh.get("x-vercel-ip-country") || gh.get("x-country-code") || ""
-      ).toUpperCase();
-      if (cc === "XX" || cc === "T1") cc = "";
-      const gip = clientIpOf(req);
-      const cachedGeo = _GEO_CACHE.get(gip);
-      if (!cc && cachedGeo && Date.now() - cachedGeo.t < 10 * 60 * 1000) cc = cachedGeo.cc;
-      const isPrivate = !gip || gip === "unknown" || /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|::1|fc|fd)/i.test(gip);
-      if (!cc && !isPrivate) {
-        const sig = (typeof AbortSignal !== "undefined" && AbortSignal.timeout)
-          ? AbortSignal.timeout(3000) : undefined;
-        try {
-          const gr = await fetch("https://api.country.is/" + encodeURIComponent(gip), { signal: sig });
-          const gd = await gr.json().catch(function () { return {}; });
-          cc = String(gd.country || "").toUpperCase();
-        } catch (e) {}
-        if (!cc) {
-          try {
-            const gr2 = await fetch("https://ipapi.co/" + encodeURIComponent(gip) + "/country/", { signal: sig });
-            const gt = String(await gr2.text()).trim().toUpperCase();
-            if (/^[A-Z]{2}$/.test(gt)) cc = gt;
-          } catch (e) {}
-        }
-        if (cc) {
-          if (_GEO_CACHE.size > 5000) _GEO_CACHE.clear();
-          _GEO_CACHE.set(gip, { cc: cc, t: Date.now() });
-        }
-      }
-      return jsonResponse({ country: cc || "UNKNOWN" });
+      return jsonResponse({ country: await resolveCountryCode(req) });
     }
 
     // 表结构自愈：每个进程只执行一次，且并行执行。
@@ -544,8 +550,27 @@ export default async function (req) {
   } },
   "vouchers.update_lottery": { sql: "UPDATE vouchers SET discount=?, final_price=?, updated_at=? WHERE id=?", auth: "admin" },
   "reg.list": { sql: "SELECT * FROM registrations ORDER BY created_at DESC LIMIT 500", auth: "admin" },
-  "reg.approve": { sql: "UPDATE registrations SET review_status='approved' WHERE id=?", auth: "admin" },
-  "reg.reject": { sql: "UPDATE registrations SET review_status='rejected' WHERE id=?", auth: "admin" },
+  "reg.approve": { auth: "admin", run: async function (p) {
+    var id = String(p[0] || "");
+    var r = await execTurso("UPDATE registrations SET review_status='approved' WHERE id=?", [id]);
+    if (!r.ok) return { ok: false, error: "操作失败" };
+    // 同步 users 表审核状态（邮箱注册/OAuth 注册会写入 users 表）
+    var row = await dbOne("SELECT username FROM registrations WHERE id=?", [id]);
+    if (row && row[0]) {
+      await execTurso("UPDATE users SET review_status='approved', updated_at=? WHERE id=?", [new Date().toISOString(), row[0]]);
+    }
+    return { ok: true, affectedRowCount: 1 };
+  } },
+  "reg.reject": { auth: "admin", run: async function (p) {
+    var id = String(p[0] || "");
+    var r = await execTurso("UPDATE registrations SET review_status='rejected' WHERE id=?", [id]);
+    if (!r.ok) return { ok: false, error: "操作失败" };
+    var row = await dbOne("SELECT username FROM registrations WHERE id=?", [id]);
+    if (row && row[0]) {
+      await execTurso("UPDATE users SET review_status='rejected', updated_at=? WHERE id=?", [new Date().toISOString(), row[0]]);
+    }
+    return { ok: true, affectedRowCount: 1 };
+  } },
   "reg.find_approved": { sql: "SELECT id, username, full_name, review_status, created_at FROM registrations WHERE username=? AND review_status='approved' LIMIT 1", auth: "public" },
   "reg.find_pending": { sql: "SELECT id, username, created_at FROM registrations WHERE username=? AND review_status='pending' LIMIT 1", auth: "public" },
   "reg.create": { sql: "INSERT INTO registrations (id, username, password_hash, full_name, birthdate, country, province, city, referrer, review_status, created_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',?)", auth: "public", kdfParams: [2], usernameParam: 1 },
@@ -1289,10 +1314,19 @@ export default async function (req) {
         actionIssued = await issueActionToken({ username: dbUser.username, role: dbUser.role, sessionToken: token });
       } catch (e) {}
 
-      logAudit("LOGIN_SUCCESS", dbUser.username, "sessions", token, "登录成功（" + dbUser.role + "）" + (emailOk ? "" : " [需绑定邮箱]"), "/login", "", "ok");
+      // 中国大陆 IP 登录成功 → 返回地区提示标记，由前端跳转提示页（仍可选择继续登录）
+      let loginCountry = "";
+      if (!isAdmin) {
+        try { loginCountry = await resolveCountryCode(req); } catch (e) {}
+      }
+      const regionRestricted = !isAdmin && String(loginCountry).toUpperCase() === "CN";
+
+      logAudit("LOGIN_SUCCESS", dbUser.username, "sessions", token, "登录成功（" + dbUser.role + "）" + (emailOk ? "" : " [需绑定邮箱]") + (regionRestricted ? " [CN]" : ""), "/login", "", "ok");
       return jsonResponse({
         ok: true, token, username: dbUser.username, role: dbUser.role, expiresAt,
         emailBindingRequired: !emailOk,
+        regionRestricted: regionRestricted,
+        country: loginCountry || "",
         actionToken: actionIssued ? actionIssued.token : "",
         actionExpiresAt: actionIssued ? actionIssued.expiresAt : "",
         actionExpiresIn: actionIssued ? actionIssued.expiresIn : 0,
@@ -2104,7 +2138,9 @@ export default async function (req) {
             "INSERT INTO oauth_tokens (token, username, oauth_id, provider, created_at, expires_at) VALUES (?,?,?,?,?,?)",
             [token, existingUsername, githubId, "github", now, expiresAt]
           );
-          const redirectUrl = returnUrl + "/login?oauth_token=" + encodeURIComponent(token) + "&state=" + encodeURIComponent(state);
+          let ghCountry = "";
+          try { ghCountry = await resolveCountryCode(req); } catch (e) {}
+          const redirectUrl = returnUrl + "/login?oauth_token=" + encodeURIComponent(token) + "&state=" + encodeURIComponent(state) + (String(ghCountry).toUpperCase() === "CN" ? "&region=CN" : "");
           return new Response(null, { status: 302, headers: { "Location": redirectUrl } });
         } else if (existingStatus === "pending") {
           // 已有待审核记录
@@ -2239,7 +2275,9 @@ export default async function (req) {
             "INSERT INTO oauth_tokens (token, username, oauth_id, provider, created_at, expires_at) VALUES (?,?,?,?,?,?)",
             [token, existingUsername, msId, "microsoft", now, expiresAt]
           );
-          const redirectUrl = returnUrl + "/login?oauth_token=" + encodeURIComponent(token) + "&state=" + encodeURIComponent(state);
+          let msCountry = "";
+          try { msCountry = await resolveCountryCode(req); } catch (e) {}
+          const redirectUrl = returnUrl + "/login?oauth_token=" + encodeURIComponent(token) + "&state=" + encodeURIComponent(state) + (String(msCountry).toUpperCase() === "CN" ? "&region=CN" : "");
           return new Response(null, { status: 302, headers: { "Location": redirectUrl } });
         } else if (existingStatus === "pending") {
           const redirectUrl = returnUrl + "/login?oauth_pending=1&username=" + encodeURIComponent(existingUsername) + "&state=" + encodeURIComponent(state);
@@ -2618,27 +2656,23 @@ export default async function (req) {
       // 标记验证通过
       await execTurso("UPDATE email_verifications SET status='verified', verified_at=? WHERE email=?", [now, emailLower]);
 
-      // 写入 registrations（免审核）
+      // 写入 registrations（需管理员审核，不再自动放行）
       await execTurso(
         "INSERT OR REPLACE INTO registrations (id, username, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, oauth_email, email, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [regId, username, passwordHash, fullName, birthdate, country, province, city, referrer, "approved", "email", emailLower, emailLower, emailLower, now]
+        [regId, username, passwordHash, fullName, birthdate, country, province, city, referrer, "pending", "email", emailLower, emailLower, emailLower, now]
       );
 
-      // 写入 users
+      // 写入 users（待管理员审核）
       await execTurso(
         "INSERT INTO users (id, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, email, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET oauth_provider=EXCLUDED.oauth_provider, oauth_id=EXCLUDED.oauth_id, email=EXCLUDED.email, updated_at=EXCLUDED.updated_at",
-        [username, passwordHash, fullName, birthdate, country, province, city, referrer, "approved", "email", emailLower, emailLower, now, now]
+        [username, passwordHash, fullName, birthdate, country, province, city, referrer, "pending", "email", emailLower, emailLower, now, now]
       );
 
-      // 生成登录 token
-      const loginToken = crypto.randomUUID ? crypto.randomUUID() : (Date.now().toString(36) + Math.random().toString(36).substring(2,15));
-      const loginExpires = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-      await execTurso(
-        "INSERT INTO oauth_tokens (token, username, oauth_id, provider, created_at, expires_at) VALUES (?,?,?,?,?,?)",
-        [loginToken, username, emailLower, "email", now, loginExpires]
-      );
-
-      return jsonResponse({ verified: true, oauth_token: loginToken, username: username, message: "验证通过" });
+      // 不再自动签发登录 token，等待管理员审核通过后使用密码登录
+      return jsonResponse({
+        verified: true, pendingReview: true, needReview: true, username: username,
+        message: "邮箱验证通过，注册申请已提交，请等待管理员审核通过后登录"
+      });
     }
 
     // 轮询：检查邮箱是否已验证通过（降级场景：邮箱触发器验证）
@@ -2660,8 +2694,17 @@ export default async function (req) {
       if (status === "verified") {
         const uname = (vrows[0][1]?.value || vrows[0][1] || "");
         // 安全：该接口匿名可访问，绝不能凭邮箱直接下发登录 Token
-        // 用户需使用注册密码走 /login 正常登录
-        return jsonResponse({ verified: true, username: uname, needLogin: true, message: "邮箱已验证，请使用密码登录" });
+        // 注册需管理员审核：通过后才可使用注册密码走 /login 正常登录
+        let regStatus = "";
+        try {
+          const { data: regQ } = await execTurso("SELECT review_status FROM registrations WHERE username=? LIMIT 1", [uname]);
+          const regRows = regQ.results?.[0]?.response?.result?.rows || [];
+          regStatus = String(regRows[0]?.[0]?.value ?? regRows[0]?.[0] ?? "");
+        } catch (e) {}
+        if (regStatus === "approved") {
+          return jsonResponse({ verified: true, username: uname, needLogin: true, message: "邮箱已验证，请使用密码登录" });
+        }
+        return jsonResponse({ verified: true, pendingReview: true, username: uname, message: "注册申请已提交，请等待管理员审核通过后登录" });
       }
       return jsonResponse({ verified: false, status: "pending" });
     }
@@ -2723,7 +2766,13 @@ export default async function (req) {
             "INSERT INTO oauth_tokens (token, username, oauth_id, provider, created_at, expires_at) VALUES (?,?,?,?,?,?)",
             [loginToken, existingUsername, emailLower, "email", now, loginExpires]
           );
-          return jsonResponse({ ok: true, oauth_token: loginToken, username: existingUsername });
+          let emailCountry = "";
+          try { emailCountry = await resolveCountryCode(req); } catch (e) {}
+          return jsonResponse({
+            ok: true, oauth_token: loginToken, username: existingUsername,
+            regionRestricted: String(emailCountry).toUpperCase() === "CN",
+            country: emailCountry || ""
+          });
         }
 
         if (existingStatus === "pending") {
