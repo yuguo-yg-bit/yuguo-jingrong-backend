@@ -4,7 +4,6 @@
 // 由 server.mjs 统一监听端口并按路径分发到主代理 / 游戏代理 / 忘记密码代理
 // ============================================================
 
-import { MailtrapClient } from "mailtrap";
 import {
   SECURITY_HEADERS, corsHeaders, timingSafeEqual, pbkdf2Hash, pbkdf2Verify,
   isRateLimited, isValidUsername,
@@ -2394,10 +2393,24 @@ export default async function (req) {
     };
     // 发送邮件：返回 true 表示已投递
     const sendVerifyMail = async function(to, subject, html, text) {
-      if (!MAILTRAP_TOKEN) return false;
-      const mailtrap = new MailtrapClient({ token: MAILTRAP_TOKEN });
-      await mailtrap.send({ from: MAIL_FROM, to: [{ email: to }], subject: subject, html: html, text: text, category: "Email Verification" });
-      return true;
+      if (!MAILTRAP_TOKEN) throw new Error("Mailtrap 未配置");
+      const controller = new AbortController();
+      const timer = setTimeout(function () { controller.abort(); }, 6000);
+      try {
+        const r = await fetch("https://send.api.mailtrap.io/api/send", {
+          method: "POST",
+          headers: { "Api-Token": MAILTRAP_TOKEN, "Authorization": "Bearer " + MAILTRAP_TOKEN, "Content-Type": "application/json" },
+          body: JSON.stringify({ from: MAIL_FROM, to: [{ email: to }], subject: subject, html: html, text: text, category: "Email Verification" }),
+          signal: controller.signal,
+        });
+        if (!r.ok) {
+          const t = await r.text().catch(function () { return ""; });
+          throw new Error("Mailtrap HTTP " + r.status + ": " + t.slice(0, 160));
+        }
+        return true;
+      } finally {
+        clearTimeout(timer);
+      }
     };
 
     // ========== 老用户绑定邮箱（发送验证码） ==========

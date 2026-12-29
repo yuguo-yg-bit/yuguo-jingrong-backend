@@ -4,7 +4,16 @@
 // 由 server.mjs 统一监听端口，按 /oauth/email/forgot-password、/oauth/email/reset-password 路由到本文件
 // ============================================================
 
-import { MailtrapClient } from "mailtrap";
+// 邮件发送统一改为原生 fetch + 超时控制，避免 SDK 或慢平台把接口拖到网关超时（表现为 Failed to fetch）
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(function () { controller.abort(); }, timeoutMs || 5000);
+  try {
+    return await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export default async function (req) {
   const ALLOW_ORIGINS = ["https://www.yuguojinrong.cc.cd", "https://yuguojinrong.cc.cd", "https://yuguo-yg-bit.github.io", "https://yuguoygbit.github.io"];
@@ -186,28 +195,36 @@ export default async function (req) {
       let mailError = null;
       let skipMailtrap = isMicrosoftEmail(emailLower);
       if (skipMailtrap) {
-        mailError = "Microsoft 邮箱域名不支持自动投递（严格头认证），请手动发送邮件";
+        mailError = "Microsoft 邮箱域名不支持 Mailtrap 自动投递（严格头认证），尝试备用邮件通道";
       } else if (MAILTRAP_TOKEN) {
         try {
-          const mailtrap = new MailtrapClient({ token: MAILTRAP_TOKEN });
-          await mailtrap.send({
-            from: { email: "hello@yuguojinrongemail.cc.cd", name: "玉国金融" },
-            to: [{ email: emailLower }],
-            subject: "玉国金融 - 重置密码验证码: " + code,
-            text: "您的重置密码验证码是: " + code + "\n\n请将此验证码输入页面完成密码重置。\n\n如非本人操作，请忽略此邮件。\n\n玉国金融团队",
-            category: "Password Reset",
-          });
+          const mtRes = await fetchWithTimeout("https://send.api.mailtrap.io/api/send", {
+            method: "POST",
+            headers: { "Api-Token": MAILTRAP_TOKEN, "Authorization": "Bearer " + MAILTRAP_TOKEN, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              from: { email: "hello@yuguojinrongemail.cc.cd", name: "玉国金融" },
+              to: [{ email: emailLower }],
+              subject: "玉国金融 - 重置密码验证码: " + code,
+              text: "您的重置密码验证码是: " + code + "\n\n请将此验证码输入页面完成密码重置。\n\n如非本人操作，请忽略此邮件。\n\n玉国金融团队",
+              category: "Password Reset",
+            }),
+          }, 4000);
+          if (!mtRes.ok) {
+            const mtText = await mtRes.text().catch(function () { return ""; });
+            throw new Error("Mailtrap HTTP " + mtRes.status + ": " + mtText.slice(0, 160));
+          }
           mailSent = true;
         } catch (e) {
           mailError = e.message || "unknown";
+          try { console.error("[forgot-mail] mailtrap failed:", String(mailError).slice(0, 200)); } catch (ignored) {}
         }
       }
 
-      if (!mailSent && !skipMailtrap) {
+      if (!mailSent) {
         const mailkiteKey = process.env.MAILKITE_API_KEY;
         if (mailkiteKey) {
           try {
-            const mkRes = await fetch("https://api.mailkite.dev/v1/send", {
+            const mkRes = await fetchWithTimeout("https://api.mailkite.dev/v1/send", {
               method: "POST",
               headers: { "Authorization": "Bearer " + mailkiteKey, "Content-Type": "application/json" },
               body: JSON.stringify({
@@ -244,12 +261,17 @@ export default async function (req) {
                   '</td></tr>' +
                   '</table></td></tr></table></body></html>'
               })
-            });
+            }, 5000);
             if (mkRes.ok) {
-              const mkData = await mkRes.json();
+              const mkData = await mkRes.json().catch(function () { return {}; });
               mailSent = !!mkData.id;
+            } else {
+              const mkText = await mkRes.text().catch(function () { return ""; });
+              try { console.error("[forgot-mail] mailkite failed:", mkRes.status, mkText.slice(0, 160)); } catch (ignored) {}
             }
-          } catch (ignored) {}
+          } catch (e) {
+            try { console.error("[forgot-mail] mailkite error:", String(e && e.message || e).slice(0, 200)); } catch (ignored) {}
+          }
         }
       }
 

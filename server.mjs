@@ -81,7 +81,16 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     console.error("[server] 请求处理异常:", err);
     if (!res.headersSent) {
-      res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+      const ALLOW_ORIGINS = ["https://www.yuguojinrong.cc.cd", "https://yuguojinrong.cc.cd", "https://yuguo-yg-bit.github.io", "https://yuguoygbit.github.io"];
+      const origin = String((req.headers && req.headers.origin) || "");
+      const headers = { "Content-Type": "application/json; charset=utf-8" };
+      if (ALLOW_ORIGINS.includes(origin)) {
+        headers["Access-Control-Allow-Origin"] = origin;
+        headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS";
+        headers["Access-Control-Allow-Headers"] = "Content-Type, X-Auth-Token, X-Session-Token";
+        headers["Vary"] = "Origin";
+      }
+      res.writeHead(500, headers);
     }
     res.end(JSON.stringify({ error: "服务器内部错误，请稍后重试" }));
   }
