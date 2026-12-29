@@ -2523,6 +2523,297 @@ export default async function (req) {
       return jsonResponse({ verified: true, message: "邮箱绑定成功" });
     }
 
+    // ========== 账号设置：信息 / 换绑邮箱人工审核 / 注销 ==========
+    async function verifyAccountPassword(username, passwordHash) {
+      if (!passwordHash || String(passwordHash).indexOf("sha256$") !== 0) return { ok: false, error: "请重新输入密码验证" };
+      let row = await dbOne("SELECT password_hash FROM registrations WHERE username=? AND review_status='approved' LIMIT 1", [username]);
+      if (!row) row = await dbOne("SELECT password_hash FROM users WHERE id=? LIMIT 1", [username]);
+      const stored = row && row[0] ? String(row[0]) : "";
+      if (!stored) return { ok: false, error: "账户不存在" };
+      let valid = false;
+      if (stored.startsWith("pbkdf2$")) {
+        const vr = await verifyPasswordHash(String(passwordHash), stored, { iterations: 120000 });
+        valid = vr.ok;
+      } else {
+        valid = timingSafeEqual(stored, String(passwordHash));
+      }
+      return valid ? { ok: true } : { ok: false, error: "密码不正确" };
+    }
+    async function getAccountEmail(username) {
+      try {
+        const u = await dbOne("SELECT email FROM users WHERE id=? LIMIT 1", [username]);
+        let email = u && u[0] ? String(u[0]) : "";
+        if (!email) {
+          const r = await dbOne("SELECT email, oauth_email, oauth_id FROM registrations WHERE username=? LIMIT 1", [username]);
+          if (r) email = String(r[0] || r[1] || r[2] || "");
+        }
+        return email || "";
+      } catch (e) { return ""; }
+    }
+    async function countPendingVouchers(username) {
+      try {
+        return await dbCount("SELECT COUNT(*) AS cnt FROM vouchers WHERE user_id=? AND status NOT IN ('已完成交易','completed','已拒绝','rejected','已关闭','closed')", [username]);
+      } catch (e) { return 0; }
+    }
+    let _accReqReady = false;
+    async function ensureAccountRequestsTable() {
+      if (_accReqReady) return;
+      try {
+        await execTurso("CREATE TABLE IF NOT EXISTS account_requests (id TEXT PRIMARY KEY, username TEXT, type TEXT, new_email TEXT, reason TEXT, status TEXT DEFAULT 'pending', created_at TEXT, reviewed_at TEXT, reviewed_by TEXT)", []);
+        _accReqReady = true;
+      } catch (e) {}
+    }
+    async function deleteAccountData(username) {
+      const stmts = [
+        "DELETE FROM sessions WHERE username=?",
+        "DELETE FROM oauth_tokens WHERE username=?",
+        "DELETE FROM email_bindings WHERE username=?",
+        "DELETE FROM user_levels WHERE user_id=?",
+        "DELETE FROM user_outfits WHERE user_id=?",
+        "DELETE FROM email_verifications WHERE username=?",
+        "DELETE FROM users WHERE id=?",
+        "DELETE FROM registrations WHERE username=?"
+      ];
+      for (const sql of stmts) {
+        try { await execTurso(sql, [username]); } catch (e) {}
+      }
+    }
+
+    if (path === "/account/info" && req.method === "POST") {
+      const bad = verifyActionName("api:account/info");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      const email = await getAccountEmail(s.username);
+      const pendingVouchers = await countPendingVouchers(s.username);
+      return jsonResponse({ ok: true, username: s.username, email: email, pendingVouchers: pendingVouchers });
+    }
+
+    if (path === "/account/email/change-review" && req.method === "POST") {
+      const bad = verifyActionName("api:account/email/change-review");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      const body = await bodyJson();
+      const email = String(body.email || "").trim().toLowerCase();
+      const username = String(s.username || "");
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return jsonResponse({ error: "邮箱格式不正确" }, 400);
+      const currentEmail = (await getAccountEmail(username)).toLowerCase();
+      if (email === currentEmail) return jsonResponse({ error: "新邮箱与当前邮箱相同" }, 400);
+      const oq = await execTurso("SELECT id FROM users WHERE email=? AND id<>? LIMIT 1", [email, username]);
+      const orows = oq.data?.results?.[0]?.response?.result?.rows || oq.data?.results?.[0]?.response?.results?.rows || [];
+      if (orows.length > 0) return jsonResponse({ error: "该邮箱已被其他账号绑定" }, 400);
+      const rq = await execTurso("SELECT username FROM registrations WHERE (email=? OR oauth_id=? OR oauth_email=?) AND username<>? LIMIT 1", [email, email, email, username]);
+      const rrows = rq.data?.results?.[0]?.response?.result?.rows || rq.data?.results?.[0]?.response?.results?.rows || [];
+      if (rrows.length > 0) return jsonResponse({ error: "该邮箱已被其他账号使用" }, 400);
+      await ensureAccountRequestsTable();
+      const now = new Date().toISOString();
+      const id = "ar_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      await execTurso("DELETE FROM account_requests WHERE username=? AND type='email_change' AND status='pending'", [username]);
+      await execTurso("INSERT INTO account_requests (id, username, type, new_email, reason, status, created_at) VALUES (?,?,?,?,?,?,?)", [id, username, "email_change", email, "无法接收验证码", "pending", now]);
+      logAudit("ACCOUNT_EMAIL_REVIEW_SUBMIT", username, "account_requests", id, "提交换绑邮箱人工审核: " + email, "/account/email/change-review", "", "ok");
+      return jsonResponse({ ok: true, pendingReview: true, message: "换绑邮箱申请已提交人工审核，请等待管理员处理" });
+    }
+
+    if (path === "/account/delete/verify-password" && req.method === "POST") {
+      const bad = verifyActionName("api:account/delete/verify-password");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      const body = await bodyJson();
+      const vr = await verifyAccountPassword(s.username, body.passwordHash);
+      if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
+      const email = await getAccountEmail(s.username);
+      return jsonResponse({ ok: true, email: email });
+    }
+
+    if (path === "/account/delete/send-code" && req.method === "POST") {
+      const bad = verifyActionName("api:account/delete/send-code");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      const body = await bodyJson();
+      const vr = await verifyAccountPassword(s.username, body.passwordHash);
+      if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
+      const email = (await getAccountEmail(s.username)).toLowerCase();
+      if (!email) return jsonResponse({ ok: true, codeSent: false, manualReviewAvailable: true, message: "当前账号未绑定邮箱，无法发送验证码，请提交人工审核" });
+      try { await execTurso("ALTER TABLE email_verifications ADD COLUMN purpose TEXT DEFAULT ''", []); } catch (e) {}
+      const code = String(Math.floor(100000 + Math.random() * 900000));
+      const now = new Date().toISOString();
+      await execTurso(
+        "INSERT OR REPLACE INTO email_verifications (email, username, password_hash, full_name, birthdate, country, province, city, referrer, code, status, purpose, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [email, s.username, "", "", "", "", "", "", "", code, "pending", "delete", now]
+      );
+      let mailSent = false;
+      let mailError = null;
+      const skipMailtrap = isMicrosoftEmail(email);
+      if (!skipMailtrap && MAILTRAP_TOKEN) {
+        try {
+          await sendVerifyMail(
+            email,
+            "玉国金融 - 注销账号验证码 " + code,
+            buildCodeEmail(code, s.username, "注销账号验证码"),
+            "您的注销账号验证码是：" + code + "\n\n30 分钟内有效。如非本人操作，请忽略本邮件。"
+          );
+          mailSent = true;
+        } catch (e) { mailError = "邮件发送失败"; }
+      } else if (skipMailtrap) {
+        mailError = "该邮箱域名暂不支持自动接收验证码";
+      }
+      if (!mailSent) {
+        return jsonResponse({ ok: true, codeSent: false, manualReviewAvailable: true, email: email, message: mailError || "验证码发送失败，可提交人工审核" });
+      }
+      return jsonResponse({ ok: true, codeSent: true, email: email, message: "验证码已发送至您的邮箱" });
+    }
+
+    if (path === "/account/delete/verify-code" && req.method === "POST") {
+      const bad = verifyActionName("api:account/delete/verify-code");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      const body = await bodyJson();
+      const vr = await verifyAccountPassword(s.username, body.passwordHash);
+      if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
+      const email = (await getAccountEmail(s.username)).toLowerCase();
+      const code = String(body.code || "").trim();
+      if (!email || !code) return jsonResponse({ error: "缺少验证码" }, 400);
+      const row = await dbOne("SELECT created_at FROM email_verifications WHERE email=? AND code=? AND status='pending' AND purpose='delete' LIMIT 1", [email, code]);
+      if (!row) return jsonResponse({ error: "验证码错误或已过期" }, 400);
+      const createdMs = new Date(row[0]).getTime();
+      const now = new Date().toISOString();
+      if (!createdMs || isNaN(createdMs) || Date.now() - createdMs > 30 * 60 * 1000) {
+        await execTurso("UPDATE email_verifications SET status='expired' WHERE email=? AND purpose='delete' AND status='pending'", [email]);
+        return jsonResponse({ error: "验证码已过期，请重新发送" }, 400);
+      }
+      await execTurso("UPDATE email_verifications SET status='verified', verified_at=? WHERE email=? AND purpose='delete'", [now, email]);
+      const pendingVouchers = await countPendingVouchers(s.username);
+      return jsonResponse({ ok: true, verified: true, pendingVouchers: pendingVouchers, message: "邮箱验证成功" });
+    }
+
+    if (path === "/account/delete/precheck" && req.method === "POST") {
+      const bad = verifyActionName("api:account/delete/precheck");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      const body = await bodyJson();
+      const vr = await verifyAccountPassword(s.username, body.passwordHash);
+      if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
+      const pendingVouchers = await countPendingVouchers(s.username);
+      return jsonResponse({ ok: true, pendingVouchers: pendingVouchers });
+    }
+
+    if (path === "/account/delete/confirm" && req.method === "POST") {
+      const bad = verifyActionName("api:account/delete/confirm");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      const body = await bodyJson();
+      if (String(body.confirmation || "").trim() !== "我已经确认注销") {
+        return jsonResponse({ error: "确认文字不正确，请输入：我已经确认注销" }, 400);
+      }
+      const vr = await verifyAccountPassword(s.username, body.passwordHash);
+      if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
+      const email = (await getAccountEmail(s.username)).toLowerCase();
+      const code = String(body.code || "").trim();
+      if (!email || !code) return jsonResponse({ error: "请先完成邮箱验证" }, 400);
+      const cutoff = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+      const verifiedRow = await dbOne("SELECT email FROM email_verifications WHERE email=? AND code=? AND status='verified' AND purpose='delete' AND created_at>=? LIMIT 1", [email, code, cutoff]);
+      if (!verifiedRow) return jsonResponse({ error: "邮箱验证已失效，请重新验证" }, 400);
+      const pendingVouchers = await countPendingVouchers(s.username);
+      if (pendingVouchers > 0) {
+        return jsonResponse({ error: "您还有 " + pendingVouchers + " 条审核中的凭证，暂不能注销", pendingVouchers: pendingVouchers }, 400);
+      }
+      const username = String(s.username || "");
+      await deleteAccountData(username);
+      try { await execTurso("DELETE FROM email_verifications WHERE email=? AND purpose='delete'", [email]); } catch (e) {}
+      logAudit("ACCOUNT_DELETED", username, "users", username, "用户自主注销账号", "/account/delete/confirm", "", "ok");
+      return jsonResponse({ ok: true, deleted: true, message: "账号已注销" });
+    }
+
+    if (path === "/account/delete/submit-review" && req.method === "POST") {
+      const bad = verifyActionName("api:account/delete/submit-review");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      const body = await bodyJson();
+      if (String(body.confirmation || "").trim() !== "我已经确认注销") {
+        return jsonResponse({ error: "确认文字不正确，请输入：我已经确认注销" }, 400);
+      }
+      const vr = await verifyAccountPassword(s.username, body.passwordHash);
+      if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
+      const pendingVouchers = await countPendingVouchers(s.username);
+      if (pendingVouchers > 0) {
+        return jsonResponse({ error: "您还有 " + pendingVouchers + " 条审核中的凭证，暂不能注销", pendingVouchers: pendingVouchers }, 400);
+      }
+      await ensureAccountRequestsTable();
+      const now = new Date().toISOString();
+      const id = "ar_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      await execTurso("DELETE FROM account_requests WHERE username=? AND type='account_delete' AND status='pending'", [s.username]);
+      await execTurso("INSERT INTO account_requests (id, username, type, new_email, reason, status, created_at) VALUES (?,?,?,?,?,?,?)", [id, s.username, "account_delete", "", "无法接收验证码", "pending", now]);
+      logAudit("ACCOUNT_DELETE_REVIEW_SUBMIT", s.username, "account_requests", id, "提交注销账号人工审核", "/account/delete/submit-review", "", "ok");
+      return jsonResponse({ ok: true, pendingReview: true, message: "注销账号申请已提交人工审核，请等待管理员处理" });
+    }
+
+    if (path === "/account/admin/list-requests" && req.method === "POST") {
+      const bad = verifyActionName("api:account/admin/list-requests");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      if (s.role !== "admin") return jsonResponse({ error: "无权执行该操作" }, 403);
+      await ensureAccountRequestsTable();
+      const q = await execTurso("SELECT id, username, type, new_email, reason, status, created_at, reviewed_at, reviewed_by FROM account_requests ORDER BY created_at DESC LIMIT 500", []);
+      const inner = q.data?.results?.[0]?.response?.result || q.data?.results?.[0]?.response?.results || {};
+      const unwrapped = unwrapTurso(inner.cols || inner.columns, inner.rows);
+      return jsonResponse({ ok: true, columns: unwrapped.columns, rows: unwrapped.rows, rowCount: unwrapped.rows.length });
+    }
+
+    if (path === "/account/admin/review-request" && req.method === "POST") {
+      const bad = verifyActionName("api:account/admin/review-request");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      if (s.role !== "admin") return jsonResponse({ error: "无权执行该操作" }, 403);
+      const body = await bodyJson();
+      const id = String(body.id || "");
+      const act = String(body.action || "");
+      if (!id || (act !== "approve" && act !== "reject")) return jsonResponse({ error: "参数不正确" }, 400);
+      await ensureAccountRequestsTable();
+      const req = await dbOne("SELECT id, username, type, new_email, status FROM account_requests WHERE id=? LIMIT 1", [id]);
+      if (!req) return jsonResponse({ error: "申请不存在" }, 404);
+      const reqUsername = String(req[1] || "");
+      const reqType = String(req[2] || "");
+      const reqEmail = String(req[3] || "").toLowerCase();
+      if (String(req[4] || "") !== "pending") return jsonResponse({ error: "该申请已处理" }, 400);
+      const now = new Date().toISOString();
+      if (act === "reject") {
+        await execTurso("UPDATE account_requests SET status='rejected', reviewed_at=?, reviewed_by=? WHERE id=?", [now, s.username, id]);
+        return jsonResponse({ ok: true, status: "rejected" });
+      }
+      if (reqType === "email_change") {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(reqEmail)) return jsonResponse({ error: "新邮箱格式不正确" }, 400);
+        const oq = await execTurso("SELECT id FROM users WHERE email=? AND id<>? LIMIT 1", [reqEmail, reqUsername]);
+        const orows = oq.data?.results?.[0]?.response?.result?.rows || oq.data?.results?.[0]?.response?.results?.rows || [];
+        if (orows.length > 0) return jsonResponse({ error: "该邮箱已被其他账号绑定" }, 400);
+        const rq = await execTurso("SELECT username FROM registrations WHERE (email=? OR oauth_id=? OR oauth_email=?) AND username<>? LIMIT 1", [reqEmail, reqEmail, reqEmail, reqUsername]);
+        const rrows = rq.data?.results?.[0]?.response?.result?.rows || rq.data?.results?.[0]?.response?.results?.rows || [];
+        if (rrows.length > 0) return jsonResponse({ error: "该邮箱已被其他账号使用" }, 400);
+        await execTurso("UPDATE users SET email=?, updated_at=? WHERE id=?", [reqEmail, now, reqUsername]);
+        await execTurso("UPDATE registrations SET email=?, oauth_id=?, oauth_email=? WHERE username=?", [reqEmail, reqEmail, reqEmail, reqUsername]);
+        await execTurso("UPDATE account_requests SET status='approved', reviewed_at=?, reviewed_by=? WHERE id=?", [now, s.username, id]);
+        logAudit("ACCOUNT_EMAIL_REVIEW_APPROVED", s.username, "account_requests", id, "通过换绑邮箱申请: " + reqUsername + " -> " + reqEmail, "/account/admin/review-request", "", "ok");
+        return jsonResponse({ ok: true, status: "approved" });
+      }
+      if (reqType === "account_delete") {
+        const pending = await countPendingVouchers(reqUsername);
+        if (pending > 0) return jsonResponse({ error: "该用户仍有 " + pending + " 条审核中的凭证，无法注销", pendingVouchers: pending }, 400);
+        await deleteAccountData(reqUsername);
+        await execTurso("UPDATE account_requests SET status='approved', reviewed_at=?, reviewed_by=? WHERE id=?", [now, s.username, id]);
+        logAudit("ACCOUNT_DELETE_REVIEW_APPROVED", s.username, "account_requests", id, "通过注销账号申请: " + reqUsername, "/account/admin/review-request", "", "ok");
+        return jsonResponse({ ok: true, status: "approved" });
+      }
+      return jsonResponse({ error: "未知申请类型" }, 400);
+    }
+
     // ========== 人工审核注册申请 ==========
     // 注册已关闭邮箱验证码 / 转发邮件降级验证，只接受「人工审核申请」：
     // 校验信息后写入 pending 状态的 registrations + users，等待管理员审核；
