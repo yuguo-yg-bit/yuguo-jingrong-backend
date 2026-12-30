@@ -212,10 +212,9 @@ export default async function (req) {
 
       let mailSent = false;
       let mailError = null;
-      let skipMailtrap = isMicrosoftEmail(emailLower);
-      if (skipMailtrap) {
-        mailError = "Microsoft 邮箱域名不支持 Mailtrap 自动投递（严格头认证），尝试备用邮件通道";
-      } else if (MAILTRAP_TOKEN) {
+      // 统一先走 Mailtrap：此前对微软系域名直接跳过，但备用通道未配置时会导致必定发送失败
+      let skipMailtrap = false;
+      if (MAILTRAP_TOKEN) {
         try {
           const mtRes = await fetchWithTimeout("https://send.api.mailtrap.io/api/send", {
             method: "POST",
