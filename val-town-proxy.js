@@ -11,6 +11,7 @@ import {
 } from "./security/core.js";
 
 let _negativePointsFixed = false;
+let _mailDiagReady = false;
 let _turnstileWarned = false;
 let _turnstileSecretInvalid = false;
 const _GEO_CACHE = new Map(); // ip -> { cc, t }，减少地区查询外呼次数
@@ -457,6 +458,18 @@ export default async function (req) {
       }
 
       return { ok: tursoRes.ok, status: tursoRes.status, data, rawText };
+    }
+
+    // 邮件发送诊断日志（落库便于排查，不记录密钥）
+    async function recordMailDiag(flow, provider, ok, detail) {
+      try {
+        if (!_mailDiagReady) {
+          await execTurso("CREATE TABLE IF NOT EXISTS mail_diag_logs (id TEXT PRIMARY KEY, created_at TEXT, flow TEXT, provider TEXT, ok INTEGER, detail TEXT)", []);
+          _mailDiagReady = true;
+        }
+        const id = "md_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        await execTurso("INSERT INTO mail_diag_logs (id, created_at, flow, provider, ok, detail) VALUES (?,?,?,?,?,?)", [id, new Date().toISOString(), flow, provider, ok ? 1 : 0, String(detail || "").slice(0, 300)]);
+      } catch (e) {}
     }
 
     // ========== 审计日志（详细、仅追加，全部写入数据库） ==========
@@ -2392,8 +2405,12 @@ export default async function (req) {
         "发送后回到注册页面点击「刷新验证状态」即可自动通过。";
     };
     // 发送邮件：返回 true 表示已投递
-    const sendVerifyMail = async function(to, subject, html, text) {
-      if (!MAILTRAP_TOKEN) throw new Error("Mailtrap 未配置");
+    const sendVerifyMail = async function(to, subject, html, text, flow) {
+      const diagFlow = flow || "verify";
+      if (!MAILTRAP_TOKEN) {
+        await recordMailDiag(diagFlow, "mailtrap", false, "to=" + to + " | Mailtrap 未配置");
+        throw new Error("Mailtrap 未配置");
+      }
       const controller = new AbortController();
       const timer = setTimeout(function () { controller.abort(); }, 6000);
       try {
@@ -2405,9 +2422,17 @@ export default async function (req) {
         });
         if (!r.ok) {
           const t = await r.text().catch(function () { return ""; });
+          await recordMailDiag(diagFlow, "mailtrap", false, "to=" + to + " | HTTP " + r.status + " " + t.slice(0, 160));
           throw new Error("Mailtrap HTTP " + r.status + ": " + t.slice(0, 160));
         }
+        await recordMailDiag(diagFlow, "mailtrap", true, "to=" + to);
         return true;
+      } catch (e) {
+        if (e && /Abort/i.test(String(e.name || ""))) {
+          await recordMailDiag(diagFlow, "mailtrap", false, "to=" + to + " | timeout");
+          throw new Error("Mailtrap 超时");
+        }
+        throw e;
       } finally {
         clearTimeout(timer);
       }
@@ -2456,7 +2481,8 @@ export default async function (req) {
             emailLower,
             "玉国金融 - 绑定邮箱验证码 " + code,
             buildCodeEmail(code, username, "邮箱绑定验证码"),
-            "您的玉国金融绑定邮箱验证码是：" + code + "\n\n30 分钟内有效，请勿转发给他人。"
+            "您的玉国金融绑定邮箱验证码是：" + code + "\n\n30 分钟内有效，请勿转发给他人。",
+            "email_bind"
           );
           mode = "code";
           mailSent = true;
@@ -2666,7 +2692,8 @@ export default async function (req) {
             email,
             "玉国金融 - 注销账号验证码 " + code,
             buildCodeEmail(code, s.username, "注销账号验证码"),
-            "您的注销账号验证码是：" + code + "\n\n30 分钟内有效。如非本人操作，请忽略本邮件。"
+            "您的注销账号验证码是：" + code + "\n\n30 分钟内有效。如非本人操作，请忽略本邮件。",
+            "account_delete"
           );
           mailSent = true;
         } catch (e) { mailError = "邮件发送失败"; }

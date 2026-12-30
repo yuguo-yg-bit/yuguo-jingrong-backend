@@ -57,8 +57,46 @@ function readBody(req) {
   });
 }
 
+// 读取邮件发送诊断日志（邮箱地址脱敏）
+async function fetchMailDiagLogs() {
+  const api = String(process.env.TURSO_API_URL || "").trim();
+  const tok = String(process.env.TURSO_RW_TOKEN || "").trim();
+  if (!api || !tok) return { error: "turso not configured" };
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(function () { controller.abort(); }, 6000);
+    let r;
+    try {
+      r = await fetch(api, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json" },
+        body: JSON.stringify({ requests: [{ type: "execute", stmt: { sql: "SELECT created_at, flow, provider, ok, detail FROM mail_diag_logs ORDER BY created_at DESC LIMIT 30" } }] }),
+        signal: controller.signal,
+      });
+    } finally { clearTimeout(timer); }
+    const d = await r.json().catch(function () { return {}; });
+    const first = d && d.results && d.results[0];
+    if (first && first.error) return { error: first.error.message || JSON.stringify(first.error) };
+    const inner = (first && first.response && first.response.result) || {};
+    const rows = (inner.rows || []).map(function (row) {
+      return row.map(function (cell) { return (cell && typeof cell === "object" && "value" in cell) ? cell.value : cell; });
+    });
+    return rows.map(function (row) {
+      return {
+        created_at: row[0],
+        flow: row[1],
+        provider: row[2],
+        ok: String(row[3]) === "1" || row[3] === 1,
+        detail: String(row[4] || "").replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/g, "***@***"),
+      };
+    });
+  } catch (e) {
+    return { error: String(e && e.name || "Error") + ": " + String(e && e.message || e).slice(0, 160) };
+  }
+}
+
 // 邮件平台诊断：只做鉴权/连通性探测（发送无效请求体，不会真实发信），不返回任何密钥
-async function mailDiagnose() {
+async function mailDiagnose(params) {
   const mtToken = String(process.env.MAILTRAP_TOKEN || "").trim();
   const mkKey = String(process.env.MAILKITE_API_KEY || "").trim();
   async function probe(name, url, headers) {
@@ -83,6 +121,30 @@ async function mailDiagnose() {
     mailtrap: mtToken ? await probe("mailtrap", "https://send.api.mailtrap.io/api/send", { "Api-Token": mtToken, "Authorization": "Bearer " + mtToken }) : null,
     mailkite: mkKey ? await probe("mailkite", "https://api.mailkite.dev/v1/send", { "Authorization": "Bearer " + mkKey }) : null,
   };
+  if (params && params.get("send") === "1" && mtToken) {
+    const start = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(function () { controller.abort(); }, 6000);
+    try {
+      const r = await fetch("https://send.api.mailtrap.io/api/send", {
+        method: "POST",
+        headers: { "Api-Token": mtToken, "Authorization": "Bearer " + mtToken, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          from: { email: "hello@yuguojinrongemail.cc.cd", name: "玉国金融" },
+          to: [{ email: "mailcheck@example.com" }],
+          subject: "玉国金融邮件通道自检",
+          text: "mail channel probe (discardable)",
+          category: "Email Verification",
+        }),
+        signal: controller.signal,
+      });
+      const txt = await r.text().catch(function () { return ""; });
+      out.sendProbe = { provider: "mailtrap", status: r.status, ms: Date.now() - start, body: txt.slice(0, 500) };
+    } catch (e) {
+      out.sendProbe = { provider: "mailtrap", status: 0, ms: Date.now() - start, error: String(e && e.name || "Error") + ": " + String(e && e.message || e).slice(0, 200) };
+    } finally { clearTimeout(timer); }
+  }
+  if (params && params.get("logs") === "1") out.mailLogs = await fetchMailDiagLogs();
   return out;
 }
 
@@ -93,7 +155,7 @@ const server = http.createServer(async (req, res) => {
     const pathname = new URL(request.url).pathname;
 
     if (pathname === "/health/mail-diag") {
-      const data = await mailDiagnose();
+      const data = await mailDiagnose(new URL(request.url).searchParams);
       const origin = String((req.headers && req.headers.origin) || "");
       const allowed = ["https://www.yuguojinrong.cc.cd", "https://yuguojinrong.cc.cd", "https://yuguo-yg-bit.github.io", "https://yuguoygbit.github.io"];
       const headers = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };

@@ -4,6 +4,8 @@
 // 由 server.mjs 统一监听端口，按 /oauth/email/forgot-password、/oauth/email/reset-password 路由到本文件
 // ============================================================
 
+let _mailDiagReady = false;
+
 // 邮件发送统一改为原生 fetch + 超时控制，避免 SDK 或慢平台把接口拖到网关超时（表现为 Failed to fetch）
 async function fetchWithTimeout(url, options, timeoutMs) {
   const controller = new AbortController();
@@ -112,6 +114,18 @@ export default async function (req) {
       return { ok: tursoRes.ok, status: tursoRes.status, data, rawText };
     }
 
+    // 邮件发送诊断日志（落库方便后台排查，不记录密钥）
+    async function recordMailDiag(flow, provider, ok, detail) {
+      try {
+        if (!_mailDiagReady) {
+          await execTurso("CREATE TABLE IF NOT EXISTS mail_diag_logs (id TEXT PRIMARY KEY, created_at TEXT, flow TEXT, provider TEXT, ok INTEGER, detail TEXT)", []);
+          _mailDiagReady = true;
+        }
+        const id = "md_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        await execTurso("INSERT INTO mail_diag_logs (id, created_at, flow, provider, ok, detail) VALUES (?,?,?,?,?,?)", [id, new Date().toISOString(), flow, provider, ok ? 1 : 0, String(detail || "").slice(0, 300)]);
+      } catch (e) {}
+    }
+
     // ========== Microsoft 邮箱检测 ==========
     function isMicrosoftEmail(email) {
       const domain = (email || "").split("@")[1]?.toLowerCase() || "";
@@ -214,9 +228,11 @@ export default async function (req) {
             throw new Error("Mailtrap HTTP " + mtRes.status + ": " + mtText.slice(0, 160));
           }
           mailSent = true;
+          await recordMailDiag("forgot_password", "mailtrap", true, "to=" + emailLower);
         } catch (e) {
           mailError = e.message || "unknown";
           try { console.error("[forgot-mail] mailtrap failed:", String(mailError).slice(0, 200)); } catch (ignored) {}
+          await recordMailDiag("forgot_password", "mailtrap", false, "to=" + emailLower + " | " + mailError);
         }
       }
 
@@ -265,12 +281,15 @@ export default async function (req) {
             if (mkRes.ok) {
               const mkData = await mkRes.json().catch(function () { return {}; });
               mailSent = !!mkData.id;
+              await recordMailDiag("forgot_password", "mailkite", mailSent, "to=" + emailLower);
             } else {
               const mkText = await mkRes.text().catch(function () { return ""; });
               try { console.error("[forgot-mail] mailkite failed:", mkRes.status, mkText.slice(0, 160)); } catch (ignored) {}
+              await recordMailDiag("forgot_password", "mailkite", false, "to=" + emailLower + " | HTTP " + mkRes.status + " " + mkText.slice(0, 160));
             }
           } catch (e) {
             try { console.error("[forgot-mail] mailkite error:", String(e && e.message || e).slice(0, 200)); } catch (ignored) {}
+            await recordMailDiag("forgot_password", "mailkite", false, "to=" + emailLower + " | " + (e && e.message || e));
           }
         }
       }
