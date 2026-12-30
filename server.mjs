@@ -57,11 +57,51 @@ function readBody(req) {
   });
 }
 
+// 邮件平台诊断：只做鉴权/连通性探测（发送无效请求体，不会真实发信），不返回任何密钥
+async function mailDiagnose() {
+  const mtToken = String(process.env.MAILTRAP_TOKEN || "").trim();
+  const mkKey = String(process.env.MAILKITE_API_KEY || "").trim();
+  async function probe(name, url, headers) {
+    const start = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(function () { controller.abort(); }, 5000);
+    try {
+      const r = await fetch(url, { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, headers), body: "{}", signal: controller.signal });
+      const txt = await r.text().catch(function () { return ""; });
+      return { provider: name, status: r.status, ms: Date.now() - start, body: txt.slice(0, 300) };
+    } catch (e) {
+      return { provider: name, status: 0, ms: Date.now() - start, error: String(e && e.name || "Error") + ": " + String(e && e.message || e).slice(0, 160) };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const out = {
+    mailtrapConfigured: !!mtToken,
+    mailtrapTokenLength: mtToken.length,
+    mailkiteConfigured: !!mkKey,
+    mailkiteKeyLength: mkKey.length,
+    mailtrap: mtToken ? await probe("mailtrap", "https://send.api.mailtrap.io/api/send", { "Api-Token": mtToken, "Authorization": "Bearer " + mtToken }) : null,
+    mailkite: mkKey ? await probe("mailkite", "https://api.mailkite.dev/v1/send", { "Authorization": "Bearer " + mkKey }) : null,
+  };
+  return out;
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const body = await readBody(req);
     const request = toWebRequest(req, body);
     const pathname = new URL(request.url).pathname;
+
+    if (pathname === "/health/mail-diag") {
+      const data = await mailDiagnose();
+      const origin = String((req.headers && req.headers.origin) || "");
+      const allowed = ["https://www.yuguojinrong.cc.cd", "https://yuguojinrong.cc.cd", "https://yuguo-yg-bit.github.io", "https://yuguoygbit.github.io"];
+      const headers = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
+      if (allowed.includes(origin)) headers["Access-Control-Allow-Origin"] = origin;
+      res.writeHead(200, headers);
+      res.end(JSON.stringify(data));
+      return;
+    }
 
     let handler = mainProxy;
     if (GAME_PATHS.has(pathname)) handler = gameProxy;
