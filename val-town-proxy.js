@@ -2408,7 +2408,7 @@ export default async function (req) {
     const sendVerifyMail = async function(to, subject, html, text, flow) {
       const diagFlow = flow || "verify";
       if (!MAILTRAP_TOKEN) {
-        await recordMailDiag(diagFlow, "mailtrap", false, "to=" + to + " | Mailtrap 未配置");
+        recordMailDiag(diagFlow, "mailtrap", false, "to=" + to + " | Mailtrap 未配置").catch(function () {});
         throw new Error("Mailtrap 未配置");
       }
       const controller = new AbortController();
@@ -2422,14 +2422,14 @@ export default async function (req) {
         });
         if (!r.ok) {
           const t = await r.text().catch(function () { return ""; });
-          await recordMailDiag(diagFlow, "mailtrap", false, "to=" + to + " | HTTP " + r.status + " " + t.slice(0, 160));
+          recordMailDiag(diagFlow, "mailtrap", false, "to=" + to + " | HTTP " + r.status + " " + t.slice(0, 160)).catch(function () {});
           throw new Error("Mailtrap HTTP " + r.status + ": " + t.slice(0, 160));
         }
-        await recordMailDiag(diagFlow, "mailtrap", true, "to=" + to);
+        recordMailDiag(diagFlow, "mailtrap", true, "to=" + to).catch(function () {});
         return true;
       } catch (e) {
         if (e && /Abort/i.test(String(e.name || ""))) {
-          await recordMailDiag(diagFlow, "mailtrap", false, "to=" + to + " | timeout");
+          recordMailDiag(diagFlow, "mailtrap", false, "to=" + to + " | timeout").catch(function () {});
           throw new Error("Mailtrap 超时");
         }
         throw e;

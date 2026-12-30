@@ -5,6 +5,7 @@
 // ============================================================
 
 let _mailDiagReady = false;
+let _forgotSchemaReady = false;
 
 // 邮件发送统一改为原生 fetch + 超时控制，避免 SDK 或慢平台把接口拖到网关超时（表现为 Failed to fetch）
 async function fetchWithTimeout(url, options, timeoutMs) {
@@ -191,12 +192,16 @@ export default async function (req) {
         }
       }
 
-      try {
-        await execTurso("ALTER TABLE email_verifications ADD COLUMN purpose TEXT DEFAULT ''", []);
-      } catch (e) {}
-      try {
-        await execTurso("ALTER TABLE email_verifications ADD COLUMN attempts INTEGER DEFAULT 0", []);
-      } catch (e) {}
+      // 表结构自愈每个进程只跑一次（原来每次请求都串行跑两条 ALTER，白白增加 1~2 秒导致网关超时）
+      if (!_forgotSchemaReady) {
+        _forgotSchemaReady = true;
+        try {
+          await Promise.all([
+            execTurso("ALTER TABLE email_verifications ADD COLUMN purpose TEXT DEFAULT ''", []).catch(function () {}),
+            execTurso("ALTER TABLE email_verifications ADD COLUMN attempts INTEGER DEFAULT 0", []).catch(function () {}),
+          ]);
+        } catch (e) {}
+      }
 
       const code = String(Math.floor(100000 + Math.random() * 900000));
 
@@ -228,11 +233,9 @@ export default async function (req) {
             throw new Error("Mailtrap HTTP " + mtRes.status + ": " + mtText.slice(0, 160));
           }
           mailSent = true;
-          await recordMailDiag("forgot_password", "mailtrap", true, "to=" + emailLower);
         } catch (e) {
           mailError = e.message || "unknown";
           try { console.error("[forgot-mail] mailtrap failed:", String(mailError).slice(0, 200)); } catch (ignored) {}
-          await recordMailDiag("forgot_password", "mailtrap", false, "to=" + emailLower + " | " + mailError);
         }
       }
 
@@ -281,19 +284,17 @@ export default async function (req) {
             if (mkRes.ok) {
               const mkData = await mkRes.json().catch(function () { return {}; });
               mailSent = !!mkData.id;
-              await recordMailDiag("forgot_password", "mailkite", mailSent, "to=" + emailLower);
             } else {
               const mkText = await mkRes.text().catch(function () { return ""; });
               try { console.error("[forgot-mail] mailkite failed:", mkRes.status, mkText.slice(0, 160)); } catch (ignored) {}
-              await recordMailDiag("forgot_password", "mailkite", false, "to=" + emailLower + " | HTTP " + mkRes.status + " " + mkText.slice(0, 160));
             }
           } catch (e) {
             try { console.error("[forgot-mail] mailkite error:", String(e && e.message || e).slice(0, 200)); } catch (ignored) {}
-            await recordMailDiag("forgot_password", "mailkite", false, "to=" + emailLower + " | " + (e && e.message || e));
           }
         }
       }
 
+      recordMailDiag("forgot_password", mailSent ? (skipMailtrap ? "mailkite" : "mailtrap") : "none", mailSent, "to=" + emailLower + (mailError ? " | " + mailError : "")).catch(function () {});
       logAudit("FORGOT_PWD_SEND", emailLower, "users", "", "发送重置验证码", "/oauth/email/forgot-password", "", mailSent ? "ok" : "mail_fail");
       // 安全：验证码永远不出现在响应体里（历史漏洞：发信失败时回传 code，可接管任意账号）
       if (!mailSent) {
