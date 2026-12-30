@@ -98,7 +98,6 @@ async function fetchMailDiagLogs() {
 // 邮件平台诊断：只做鉴权/连通性探测（发送无效请求体，不会真实发信），不返回任何密钥
 async function mailDiagnose(params) {
   const mtToken = String(process.env.MAILTRAP_TOKEN || "").trim();
-  const mkKey = String(process.env.MAILKITE_API_KEY || "").trim();
   async function probe(name, url, headers) {
     const start = Date.now();
     const controller = new AbortController();
@@ -116,10 +115,7 @@ async function mailDiagnose(params) {
   const out = {
     mailtrapConfigured: !!mtToken,
     mailtrapTokenLength: mtToken.length,
-    mailkiteConfigured: !!mkKey,
-    mailkiteKeyLength: mkKey.length,
     mailtrap: mtToken ? await probe("mailtrap", "https://send.api.mailtrap.io/api/send", { "Api-Token": mtToken, "Authorization": "Bearer " + mtToken }) : null,
-    mailkite: mkKey ? await probe("mailkite", "https://api.mailkite.dev/v1/send", { "Authorization": "Bearer " + mkKey }) : null,
   };
   if (params && params.get("send") === "1" && mtToken) {
     const start = Date.now();

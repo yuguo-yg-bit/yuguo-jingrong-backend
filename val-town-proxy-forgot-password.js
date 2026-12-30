@@ -210,92 +210,37 @@ export default async function (req) {
         [emailLower, "__reset__", "", "", "", "", "", "", "", code, "pending", "reset", now]
       );
 
+      // 全站邮件只走 Mailtrap，失败直接报错（不再降级其他平台）
+      if (!MAILTRAP_TOKEN) {
+        recordMailDiag("forgot_password", "mailtrap", false, "MAILTRAP_TOKEN 未配置").catch(function () {});
+        return jsonResponse({ ok: false, email: emailLower, mailSent: false, error: "邮件服务未配置，请联系管理员" }, 502);
+      }
       let mailSent = false;
       let mailError = null;
-      // 统一先走 Mailtrap：此前对微软系域名直接跳过，但备用通道未配置时会导致必定发送失败
-      let skipMailtrap = false;
-      if (MAILTRAP_TOKEN) {
-        try {
-          const mtRes = await fetchWithTimeout("https://send.api.mailtrap.io/api/send", {
-            method: "POST",
-            headers: { "Api-Token": MAILTRAP_TOKEN, "Authorization": "Bearer " + MAILTRAP_TOKEN, "Content-Type": "application/json" },
-            body: JSON.stringify({
-              from: { email: "hello@yuguojinrongemail.cc.cd", name: "玉国金融" },
-              to: [{ email: emailLower }],
-              subject: "玉国金融 - 重置密码验证码: " + code,
-              text: "您的重置密码验证码是: " + code + "\n\n请将此验证码输入页面完成密码重置。\n\n如非本人操作，请忽略此邮件。\n\n玉国金融团队",
-              category: "Password Reset",
-            }),
-          }, 4000);
-          if (!mtRes.ok) {
-            const mtText = await mtRes.text().catch(function () { return ""; });
-            throw new Error("Mailtrap HTTP " + mtRes.status + ": " + mtText.slice(0, 160));
-          }
-          mailSent = true;
-        } catch (e) {
-          mailError = e.message || "unknown";
-          try { console.error("[forgot-mail] mailtrap failed:", String(mailError).slice(0, 200)); } catch (ignored) {}
+      try {
+        const mtRes = await fetchWithTimeout("https://send.api.mailtrap.io/api/send", {
+          method: "POST",
+          headers: { "Api-Token": MAILTRAP_TOKEN, "Authorization": "Bearer " + MAILTRAP_TOKEN, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            from: { email: "hello@yuguojinrongemail.cc.cd", name: "玉国金融" },
+            to: [{ email: emailLower }],
+            subject: "玉国金融 - 重置密码验证码: " + code,
+            text: "您的重置密码验证码是: " + code + "\n\n请将此验证码输入页面完成密码重置。\n\n如非本人操作，请忽略此邮件。\n\n玉国金融团队",
+            category: "Password Reset",
+          }),
+        }, 5000);
+        if (!mtRes.ok) {
+          const mtText = await mtRes.text().catch(function () { return ""; });
+          throw new Error("Mailtrap HTTP " + mtRes.status + ": " + mtText.slice(0, 160));
         }
+        mailSent = true;
+      } catch (e) {
+        mailError = e.message || "unknown";
+        try { console.error("[forgot-mail] mailtrap failed:", String(mailError).slice(0, 200)); } catch (ignored) {}
       }
 
-      if (!mailSent) {
-        const mailkiteKey = process.env.MAILKITE_API_KEY;
-        if (mailkiteKey) {
-          try {
-            const mkRes = await fetchWithTimeout("https://api.mailkite.dev/v1/send", {
-              method: "POST",
-              headers: { "Authorization": "Bearer " + mailkiteKey, "Content-Type": "application/json" },
-              body: JSON.stringify({
-                from: "玉国金融 <noreply@yuguojinrong.mailk.us>",
-                to: [emailLower],
-                subject: "玉国金融 - 重置密码验证码 " + code,
-                html: '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="margin:0;padding:0;background:#f5f0e8;">' +
-                  '<table width="100%" cellpadding="0" cellspacing="0" style="background:#f5f0e8;padding:40px 0;">' +
-                  '<tr><td align="center">' +
-                  '<table width="480" cellpadding="0" cellspacing="0" style="background:#fff;border-radius:12px;overflow:hidden;box-shadow:0 4px 24px rgba(0,0,0,0.08);">' +
-                  '<tr><td style="background:linear-gradient(135deg,#1a1a2e 0%,#16213e 100%);padding:32px 40px;text-align:center;">' +
-                  '<div style="font-size:28px;font-weight:700;color:#b8860b;letter-spacing:2px;">玉国金融</div>' +
-                  '<div style="font-size:13px;color:#8892a4;margin-top:6px;letter-spacing:1px;">YUGUO FINANCE</div>' +
-                  '</td></tr>' +
-                  '<tr><td style="padding:36px 40px 28px;">' +
-                  '<p style="font-size:16px;color:#333;margin:0 0 8px;">您好，</p>' +
-                  '<p style="font-size:14px;color:#666;line-height:1.8;margin:0 0 28px;">您正在重置玉国金融账户的登录密码。请使用以下验证码完成密码重置。</p>' +
-                  '<table width="100%" cellpadding="0" cellspacing="0" style="background:#faf8f3;border:2px dashed #b8860b;border-radius:10px;margin-bottom:24px;">' +
-                  '<tr><td style="padding:20px;text-align:center;">' +
-                  '<div style="font-size:12px;color:#999;margin-bottom:8px;letter-spacing:2px;">重置密码验证码</div>' +
-                  '<div style="font-size:36px;font-weight:700;color:#b8860b;letter-spacing:8px;font-family:\'Courier New\',monospace;">' + code + '</div>' +
-                  '<div style="font-size:12px;color:#999;margin-top:6px;">15 分钟内有效 · 请勿转发他人</div>' +
-                  '</td></tr></table>' +
-                  '</td></tr>' +
-                  '<tr><td style="padding:0 40px 32px;">' +
-                  '<table width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid #eee;padding-top:24px;">' +
-                  '<tr><td style="font-size:12px;color:#999;line-height:1.8;">' +
-                  '<p style="margin:0 0 4px;">📌 如非本人操作，请忽略此邮件。</p>' +
-                  '<p style="margin:0;">🔒 验证码 15 分钟内有效。</p>' +
-                  '</td></tr></table>' +
-                  '</td></tr>' +
-                  '<tr><td style="background:#fafafa;padding:20px 40px;text-align:center;">' +
-                  '<div style="font-size:11px;color:#bbb;">此邮件由系统自动发送 · 请勿回复 · 玉国金融 © ' + new Date().getFullYear() + '</div>' +
-                  '</td></tr>' +
-                  '</table></td></tr></table></body></html>'
-              })
-            }, 5000);
-            if (mkRes.ok) {
-              const mkData = await mkRes.json().catch(function () { return {}; });
-              mailSent = !!mkData.id;
-            } else {
-              const mkText = await mkRes.text().catch(function () { return ""; });
-              try { console.error("[forgot-mail] mailkite failed:", mkRes.status, mkText.slice(0, 160)); } catch (ignored) {}
-            }
-          } catch (e) {
-            try { console.error("[forgot-mail] mailkite error:", String(e && e.message || e).slice(0, 200)); } catch (ignored) {}
-          }
-        }
-      }
-
-      recordMailDiag("forgot_password", mailSent ? (skipMailtrap ? "mailkite" : "mailtrap") : "none", mailSent, "to=" + emailLower + (mailError ? " | " + mailError : "")).catch(function () {});
+      recordMailDiag("forgot_password", "mailtrap", mailSent, "to=" + emailLower + (mailError ? " | " + mailError : "")).catch(function () {});
       logAudit("FORGOT_PWD_SEND", emailLower, "users", "", "发送重置验证码", "/oauth/email/forgot-password", "", mailSent ? "ok" : "mail_fail");
-      // 安全：验证码永远不出现在响应体里（历史漏洞：发信失败时回传 code，可接管任意账号）
       if (!mailSent) {
         return jsonResponse({
           ok: false,

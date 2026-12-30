@@ -2471,39 +2471,26 @@ export default async function (req) {
         [emailLower, username, code, "pending", now]
       );
 
-      let mode = "forward";
-      let mailSent = false;
-      let mailError = null;
-      const skipMailtrap = isMicrosoftEmail(emailLower);
-      if (!skipMailtrap && MAILTRAP_TOKEN) {
-        try {
-          await sendVerifyMail(
-            emailLower,
-            "玉国金融 - 绑定邮箱验证码 " + code,
-            buildCodeEmail(code, username, "邮箱绑定验证码"),
-            "您的玉国金融绑定邮箱验证码是：" + code + "\n\n30 分钟内有效，请勿转发给他人。",
-            "email_bind"
-          );
-          mode = "code";
-          mailSent = true;
-        } catch (e) {
-          console.error("[mailtrap]", String(e).substring(0, 200));
-          mailError = e.message || "unknown";
-        }
-      } else if (skipMailtrap) {
-        mailError = "该邮箱域名暂不支持自动投递，已自动切换为转发验证模式";
+      // 全站邮件只走 Mailtrap，失败直接报错
+      if (!MAILTRAP_TOKEN) return jsonResponse({ error: "邮件服务未配置，请联系管理员" }, 502);
+      try {
+        await sendVerifyMail(
+          emailLower,
+          "玉国金融 - 绑定邮箱验证码 " + code,
+          buildCodeEmail(code, username, "邮箱绑定验证码"),
+          "您的玉国金融绑定邮箱验证码是：" + code + "\n\n30 分钟内有效，请勿转发给他人。",
+          "email_bind"
+        );
+      } catch (e) {
+        console.error("[mailtrap]", String(e).substring(0, 200));
+        return jsonResponse({ error: "验证码发送失败，请稍后重试或联系管理员" }, 502);
       }
 
       return jsonResponse({
         ok: true,
-        mode: mode,
-        mailSent: mailSent,
-        mailError: mailError,
-        skipMailtrap: skipMailtrap || false,
-        forwardTo: FORWARD_MAILBOX,
-        message: mode === "code"
-          ? "验证码已发送到邮箱"
-          : "请用您的邮箱发送验证邮件到 " + FORWARD_MAILBOX
+        mode: "code",
+        mailSent: true,
+        message: "验证码已发送到邮箱"
       });
     }
 
@@ -2683,25 +2670,18 @@ export default async function (req) {
         "INSERT OR REPLACE INTO email_verifications (email, username, password_hash, full_name, birthdate, country, province, city, referrer, code, status, purpose, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         [email, s.username, "", "", "", "", "", "", "", code, "pending", "delete", now]
       );
-      let mailSent = false;
-      let mailError = null;
-      const skipMailtrap = isMicrosoftEmail(email);
-      if (!skipMailtrap && MAILTRAP_TOKEN) {
-        try {
-          await sendVerifyMail(
-            email,
-            "玉国金融 - 注销账号验证码 " + code,
-            buildCodeEmail(code, s.username, "注销账号验证码"),
-            "您的注销账号验证码是：" + code + "\n\n30 分钟内有效。如非本人操作，请忽略本邮件。",
-            "account_delete"
-          );
-          mailSent = true;
-        } catch (e) { mailError = "邮件发送失败"; }
-      } else if (skipMailtrap) {
-        mailError = "该邮箱域名暂不支持自动接收验证码";
-      }
-      if (!mailSent) {
-        return jsonResponse({ ok: true, codeSent: false, manualReviewAvailable: true, email: email, message: mailError || "验证码发送失败，可提交人工审核" });
+      // 全站邮件只走 Mailtrap，失败直接报错
+      if (!MAILTRAP_TOKEN) return jsonResponse({ error: "邮件服务未配置，请联系管理员" }, 502);
+      try {
+        await sendVerifyMail(
+          email,
+          "玉国金融 - 注销账号验证码 " + code,
+          buildCodeEmail(code, s.username, "注销账号验证码"),
+          "您的注销账号验证码是：" + code + "\n\n30 分钟内有效。如非本人操作，请忽略本邮件。",
+          "account_delete"
+        );
+      } catch (e) {
+        return jsonResponse({ error: "验证码发送失败，请稍后重试或联系管理员" }, 502);
       }
       return jsonResponse({ ok: true, codeSent: true, email: email, message: "验证码已发送至您的邮箱" });
     }
