@@ -289,7 +289,7 @@ export default async function (req) {
     }
 
  if (path === "/health") {
-      return jsonResponse({ ok: true, time: new Date().toISOString() });
+      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "mail-templates-20261231" });
     }
 
     // ========== 国家/地区判断（用于地区限制） ==========
