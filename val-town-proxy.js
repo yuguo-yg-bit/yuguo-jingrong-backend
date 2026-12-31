@@ -9,6 +9,7 @@ import {
   isRateLimited, isValidUsername,
   issueActionToken, verifyActionEnvelope, sha256Hex,
 } from "./security/core.js";
+import { codeEmailHtml, codeEmailText } from "./email-templates.js";
 
 let _negativePointsFixed = false;
 let _mailDiagReady = false;
@@ -2372,17 +2373,12 @@ export default async function (req) {
         '</td></tr>' +
         '</table></td></tr></table></body></html>';
     };
-    // 模式一：直接下发 6 位验证码（不放任何“转发到某邮箱”的提示）
-    const buildCodeEmail = function(code, username, purpose) {
-      const inner =
-        '<table width="100%" cellpadding="0" cellspacing="0" style="background:#faf8f3;border:2px dashed #c9a227;border-radius:12px;margin:0 0 22px;">' +
-        '<tr><td style="padding:22px 16px;text-align:center;">' +
-        '<div style="font-size:12px;color:#999;letter-spacing:2px;margin-bottom:10px;">' + (purpose || "邮箱验证码") + '</div>' +
-        '<div style="font-size:42px;font-weight:700;color:#b8860b;letter-spacing:12px;font-family:\'Courier New\',Consolas,monospace;">' + code + '</div>' +
-        '<div style="font-size:12px;color:#999;margin-top:10px;">30 分钟内有效 · 请勿转发给他人</div>' +
-        '</td></tr></table>' +
-        '<p style="font-size:13px;color:#666;line-height:1.8;margin:0;">请在网页中输入这 6 位验证码完成验证。如非本人操作，请忽略本邮件。</p>';
-      return mailShell("您好，" + (username || "新用户"), "我们收到了您的验证请求，请使用下方验证码继续。", inner);
+    // 模式一：直接下发 6 位验证码（按类型使用精美 HTML 模板：register/bind/delete/reset）
+    const buildCodeEmail = function(code, username, type) {
+      return codeEmailHtml(type || "bind", code, username);
+    };
+    const buildCodeEmailText = function(code, username, type) {
+      return codeEmailText(type || "bind", code, username);
     };
     // 模式二：邮箱无法直接投递时，引导用户用本人邮箱转发/发送到收件邮箱（不含正常验证码）
     const buildForwardEmail = function(username, email) {
@@ -2478,8 +2474,8 @@ export default async function (req) {
         await sendVerifyMail(
           emailLower,
           "玉国金融 - 绑定邮箱验证码 " + code,
-          buildCodeEmail(code, username, "邮箱绑定验证码"),
-          "您的玉国金融绑定邮箱验证码是：" + code + "\n\n30 分钟内有效，请勿转发给他人。",
+          buildCodeEmail(code, username, "bind"),
+          buildCodeEmailText(code, username, "bind"),
           "email_bind"
         );
       } catch (e) {
@@ -2677,8 +2673,8 @@ export default async function (req) {
         await sendVerifyMail(
           email,
           "玉国金融 - 注销账号验证码 " + code,
-          buildCodeEmail(code, s.username, "注销账号验证码"),
-          "您的注销账号验证码是：" + code + "\n\n30 分钟内有效。如非本人操作，请忽略本邮件。",
+          buildCodeEmail(code, s.username, "delete"),
+          buildCodeEmailText(code, s.username, "delete"),
           "account_delete"
         );
       } catch (e) {
@@ -2883,8 +2879,8 @@ export default async function (req) {
         await sendVerifyMail(
           emailLower,
           "玉国金融 - 注册邮箱验证码 " + code,
-          buildCodeEmail(code, username, "注册邮箱验证码"),
-          "您的玉国金融注册验证码是：" + code + "\n\n30 分钟内有效，请勿转发给他人。",
+          buildCodeEmail(code, username, "register"),
+          buildCodeEmailText(code, username, "register"),
           "register_code"
         );
       } catch (e) {

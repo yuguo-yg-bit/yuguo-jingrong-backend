@@ -7,6 +7,8 @@
 let _mailDiagReady = false;
 let _forgotSchemaReady = false;
 
+import { codeEmailHtml, codeEmailText } from "./email-templates.js";
+
 // 邮件发送统一改为原生 fetch + 超时控制，避免 SDK 或慢平台把接口拖到网关超时（表现为 Failed to fetch）
 async function fetchWithTimeout(url, options, timeoutMs) {
   const controller = new AbortController();
@@ -225,7 +227,8 @@ export default async function (req) {
             from: { email: "hello@yuguojinrongemail.cc.cd", name: "玉国金融" },
             to: [{ email: emailLower }],
             subject: "玉国金融 - 重置密码验证码: " + code,
-            text: "您的重置密码验证码是: " + code + "\n\n请将此验证码输入页面完成密码重置。\n\n如非本人操作，请忽略此邮件。\n\n玉国金融团队",
+            html: codeEmailHtml("reset", code),
+            text: codeEmailText("reset", code),
             category: "Password Reset",
           }),
         }, 5000);
