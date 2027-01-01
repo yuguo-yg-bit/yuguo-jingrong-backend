@@ -606,7 +606,8 @@ export default async function (req) {
     // voucher: params 中存放凭证 id 的下标（-1 表示最后一个），服务端校验凭证归属
     const DB_OPS = {
   "vouchers.list_mine": { sql: "SELECT * FROM vouchers WHERE user_id=? AND user_id NOT LIKE '【%】%' AND shop_name NOT LIKE '【%】%' ORDER BY created_at DESC LIMIT 500", auth: "user", owner: 0 },
-  "vouchers.list_all": { sql: "SELECT * FROM vouchers WHERE user_id NOT LIKE '【%】%' AND shop_name NOT LIKE '【%】%' ORDER BY created_at DESC LIMIT 500", auth: "admin" },
+  // 列表接口不返回几 MB 的 base64 图片/签名（免费 0.1 核实例拉全量会被拖死），详情按需用 vouchers.get_by_id 取
+  "vouchers.list_all": { sql: "SELECT id, user_id, order_type, shop_name, '' AS shop_photo, '' AS order_photos, latitude, longitude, amount, discounted_amount, discount, status, payment_status, payment_method, remark, '' AS signature, reject_reason, platform, order_no, '' AS product_photo, '' AS shopping_photos, electric_category, electric_brand, electric_apply_amount, electric_subsidy_rate, electric_subsidy_amount, review_result, final_price, is_urgent, urgent_reason, urgent_username, urgent_time, created_at, updated_at FROM vouchers WHERE substr(user_id, 1, 1) <> '【' AND substr(shop_name, 1, 1) <> '【' ORDER BY created_at DESC LIMIT 500", auth: "admin" },
   // 凭证 id 是连续整数，不加归属校验即可枚举全站凭证（姓名/门店/金额/折扣）
   "vouchers.get_by_id": { sql: "SELECT * FROM vouchers WHERE id=? LIMIT 1", auth: "user", voucher: 0 },
   "vouchers.next_id": { sql: "SELECT COALESCE(MAX(CAST(id AS INTEGER)), 0) + 1 AS next_id FROM vouchers", auth: "user" },
