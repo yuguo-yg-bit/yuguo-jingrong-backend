@@ -18,4 +18,4 @@ scaling:
 health_check:
   type: http
   http_path: "/health"
-  interval_in_seconds: 15
+  interval_in_seconds: 30

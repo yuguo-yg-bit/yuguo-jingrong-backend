@@ -412,7 +412,7 @@ export default async function (req) {
     async function hashPassword(password) {
       // 入参可能是明文，也可能是前端已算好的 sha256$ 摘要；
       // 两种都作为 secret 再套一层慢哈希，从而在不改前端的前提下完成升级。
-      return await pbkdf2Hash(String(password || ""), { pepper: PASSWORD_PEPPER, iterations: 120000 });
+      return await pbkdf2Hash(String(password || ""), { pepper: PASSWORD_PEPPER, iterations: 20000 });
     }
 
     // 兼容「pepper 后补配置」：先用当前 pepper 校验，失败再试空 pepper。
@@ -420,7 +420,7 @@ export default async function (req) {
     // 由调用方用当前 pepper 重写，逐步完成轮换（否则补配 pepper 会让老用户全部登不上）。
     async function verifyPasswordHash(secret, stored, opts) {
       const o = opts || {};
-      const iterations = Number(o.iterations || 120000);
+      const iterations = Number(o.iterations || 20000);
       const r = await pbkdf2Verify(String(secret), stored, { pepper: PASSWORD_PEPPER, iterations: iterations });
       if (r.ok || !PASSWORD_PEPPER) return r;
       const legacy = await pbkdf2Verify(String(secret), stored, { pepper: "", iterations: iterations });
@@ -1257,7 +1257,7 @@ export default async function (req) {
         for (let ki = 0; ki < def.kdfParams.length; ki++) {
           const idx = def.kdfParams[ki];
           const v = String(params[idx] == null ? "" : params[idx]);
-          if (v.startsWith("sha256$")) params[idx] = await pbkdf2Hash(v, { pepper: PASSWORD_PEPPER, iterations: 120000 });
+          if (v.startsWith("sha256$")) params[idx] = await pbkdf2Hash(v, { pepper: PASSWORD_PEPPER, iterations: 20000 });
         }
       }
       // 用户名白名单：从源头切断“用户名带引号 → 后台表格属性注入 XSS”
@@ -1516,7 +1516,7 @@ export default async function (req) {
             valid = vr.ok; needsUpgrade = vr.needsUpgrade;
           } else if (legacyPasswordHash.indexOf("sha256$") === 0) {
             if (stored.indexOf("pbkdf2$") === 0) {
-              const vr = await verifyPasswordHash(legacyPasswordHash, stored, { iterations: 120000 });
+              const vr = await verifyPasswordHash(legacyPasswordHash, stored, { iterations: 20000 });
               valid = vr.ok;
             } else {
               valid = timingSafeEqual(stored, legacyPasswordHash);
@@ -2953,7 +2953,7 @@ export default async function (req) {
         const legacyInput = plain.indexOf("sha256$") === 0 ? plain : ("sha256$" + plain);
         let ok = false;
         if (stored.indexOf("pbkdf2$") === 0) {
-          const vr = await verifyPasswordHash(legacyInput, stored, { iterations: 120000 });
+          const vr = await verifyPasswordHash(legacyInput, stored, { iterations: 20000 });
           ok = !!vr.ok;
         } else if (stored.indexOf("sha256$") === 0) {
           ok = timingSafeEqual(stored, legacyInput);

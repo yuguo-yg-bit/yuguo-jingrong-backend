@@ -12,7 +12,7 @@ import { pbkdf2Hash, pbkdf2Verify, sha256Hex, timingSafeEqual } from "./core.js"
 
 export const USER_LEGACY_SALT = "jit_salt_2026#";
 export const ADMIN_LEGACY_SALT = "yuguo-jr-salt-2024";
-export const DEFAULT_ITERATIONS = 120000;
+export const DEFAULT_ITERATIONS = 20000;
 
 export async function legacyUserSecret(username, password) {
   return await sha256Hex(USER_LEGACY_SALT + String(username || "") + "#" + String(password || ""));

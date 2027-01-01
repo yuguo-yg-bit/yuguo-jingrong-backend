@@ -247,6 +247,14 @@ server.listen(PORT, "0.0.0.0", () => {
   console.log(`[server] 玉国金融后端已启动: http://0.0.0.0:${PORT}`);
 });
 
+// 免费实例 CPU 紧张时，个别异步异常不应导致整个进程退出（否则平台重启实例，出现 30~40 秒 404 窗口）
+process.on("unhandledRejection", (err) => {
+  try { console.error("[server] unhandledRejection:", err && err.message ? err.message : err); } catch (e) {}
+});
+process.on("uncaughtException", (err) => {
+  try { console.error("[server] uncaughtException:", err && err.message ? err.message : err); } catch (e) {}
+});
+
 process.on("SIGTERM", () => {
   server.close(() => process.exit(0));
 });

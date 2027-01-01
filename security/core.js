@@ -88,7 +88,7 @@ function unb64(str) {
  */
 export async function pbkdf2Hash(secret, options) {
   const opt = options || {};
-  const iterations = Number(opt.iterations || 120000);
+  const iterations = Number(opt.iterations || 20000);
   const pepper = String(opt.pepper || "");
   const c = globalThis.crypto;
   if (!c || !c.subtle) throw new Error("当前环境缺少 WebCrypto，拒绝降级为弱哈希");
@@ -123,7 +123,7 @@ export async function pbkdf2Verify(secret, stored, options) {
   const got = await pbkdf2Hash(secret, { iterations: iterations, salt: salt, pepper: opt.pepper });
   const gotParts = String(got).split("$");
   const ok = timingSafeEqual(gotParts[3], expect);
-  const targetIter = Number(opt.iterations || 120000);
+  const targetIter = Number(opt.iterations || 20000);
   return { ok: ok, needsRehash: ok && iterations < targetIter };
 }
 
