@@ -314,6 +314,10 @@ export default async function (req) {
         "ALTER TABLE user_levels ADD COLUMN cover TEXT DEFAULT ''",
         "ALTER TABLE user_levels ADD COLUMN last_wheel_free TEXT DEFAULT ''",
         "ALTER TABLE user_levels ADD COLUMN discount_backup TEXT DEFAULT '[]'",
+        // 玉国虚拟个人钱包（玉币为虚构虚拟币，1 玉币 = 10 元人民币仅作站内换算展示）
+        "CREATE TABLE IF NOT EXISTS wallet_accounts (user_id TEXT PRIMARY KEY, balance_cents INTEGER NOT NULL DEFAULT 0, created_at TEXT, updated_at TEXT)",
+        "CREATE TABLE IF NOT EXISTS yuguo_id_docs (doc_no TEXT PRIMARY KEY, pw_hash TEXT NOT NULL, holder_name TEXT DEFAULT '', bound_user_id TEXT DEFAULT '', bound_at TEXT DEFAULT '', status TEXT DEFAULT 'active', created_at TEXT, updated_at TEXT)",
+        "CREATE TABLE IF NOT EXISTS wallet_ledger (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, delta_cents INTEGER NOT NULL DEFAULT 0, balance_after_cents INTEGER NOT NULL DEFAULT 0, reason TEXT DEFAULT '', operator TEXT DEFAULT '', created_at TEXT)",
       ];
       _schemaEnsurePromise = Promise.allSettled(schemaTasks.map(function (sql) {
         return execTurso(sql, []);
@@ -353,7 +357,8 @@ export default async function (req) {
       "whitelist","sys_config","test_ping","test_users","oauth_tokens","task_rewards",
       "user_levels","lottery_tickets","lottery_records","win_wall","risk_control",
       "user_monthly_rewards","user_outfits","community_statuses","community_likes","community_comments","community_bans","email_verifications","sqlite_sequence","ledger","audit_logs","sessions","farm_data",
-      "game_shop_stock","game_shelves","game_farm_plots","game_engine_state","game_engine_log"
+      "game_shop_stock","game_shelves","game_farm_plots","game_engine_state","game_engine_log",
+      "wallet_accounts","wallet_ledger","yuguo_id_docs"
     ];
     const DANGER_KEYWORDS = ["DROP","ATTACH","DETACH","VACUUM","REINDEX","TRIGGER","TRUNCATE","PRAGMA"];
 
@@ -404,7 +409,7 @@ export default async function (req) {
       // 8) 身份/账务类表禁止走通用 SQL 通道：
       //    管理员后台只需要读，写必须走具名操作，
       //    避免“一条 UPDATE 就把任意账号改成 admin / 直接造一条会话”。
-      const SENSITIVE_WRITE = ["sessions","oauth_tokens","users","registrations","ledger","audit_logs","email_verifications","email_bindings"];
+      const SENSITIVE_WRITE = ["sessions","oauth_tokens","users","registrations","ledger","audit_logs","email_verifications","email_bindings","wallet_accounts","wallet_ledger","yuguo_id_docs"];
       if (/^(INSERT|UPDATE|DELETE|REPLACE)\s/i.test(trimmed)) {
         for (let i = 0; i < SENSITIVE_WRITE.length; i++) {
           const t = SENSITIVE_WRITE[i];
@@ -917,6 +922,16 @@ export default async function (req) {
       const rows = (inner && inner.rows) ? inner.rows : [];
       if (!rows.length) return null;
       return rows[0].map(function (v) { return (v && typeof v === "object" && "value" in v) ? v.value : v; });
+    }
+
+    // 读取多行（自动 unwrap Turso 类型），无数据返回 []
+    async function dbAll(sql, params) {
+      const q = await execTurso(sql, params);
+      const inner = q.data?.results?.[0]?.response?.result || q.data?.results?.[0]?.response?.results || q.data?.results?.[0];
+      const rows = (inner && inner.rows) ? inner.rows : [];
+      return rows.map(function (r) {
+        return r.map(function (v) { return (v && typeof v === "object" && "value" in v) ? v.value : v; });
+      });
     }
 
     // 改密/换绑后回收旧凭证：管理员改他人密码→全部下线；用户改自己密码→保留当前会话，其余全部失效
@@ -2600,6 +2615,248 @@ export default async function (req) {
       for (const sql of stmts) {
         try { await execTurso(sql, [username]); } catch (e) {}
       }
+    }
+
+    // ========== 玉国虚拟个人钱包 ==========
+    // 玉币是玉国虚拟国度内的虚构虚拟币（1 玉币 = 10 元人民币仅作站内换算展示，非真实货币）。
+    // 用户首次进入工作台必须绑定「玉果个人身份证明文件号码 + 使用密码」后才能使用钱包；
+    // 余额只能由管理员/客服在后台调整，前端不提供任何直接改余额的通道。
+    const WALLET_RATE_CNY = 10;
+    function _walletMaskDoc(docNo) {
+      const s = String(docNo || "");
+      if (!s) return "";
+      if (s.length <= 4) return s.slice(0, 1) + "***";
+      return s.slice(0, 2) + "****" + s.slice(-2);
+    }
+    async function walletLedgerAdd(userId, deltaCents, balanceAfterCents, reason, operator) {
+      try {
+        const id = "wl_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        await execTurso(
+          "INSERT INTO wallet_ledger (id, user_id, delta_cents, balance_after_cents, reason, operator, created_at) VALUES (?,?,?,?,?,?,?)",
+          [id, String(userId), Math.round(Number(deltaCents) || 0), Math.round(Number(balanceAfterCents) || 0),
+           String(reason || "").slice(0, 120), String(operator || "").slice(0, 60), new Date().toISOString()]
+        );
+      } catch (e) {}
+    }
+    async function walletSnapshot(userId) {
+      const uid = String(userId || "");
+      const doc = await dbOne("SELECT doc_no, holder_name, bound_at FROM yuguo_id_docs WHERE bound_user_id=? LIMIT 1", [uid]);
+      if (!doc) {
+        return { ok: true, bound: false, rate: WALLET_RATE_CNY, balanceCents: 0, balance: 0, rmb: 0, docNoMasked: "", holderName: "", boundAt: "", logs: [] };
+      }
+      const w = await dbOne("SELECT balance_cents FROM wallet_accounts WHERE user_id=? LIMIT 1", [uid]);
+      const cents = Math.max(0, parseInt(w ? w[0] : 0, 10) || 0);
+      let logs = [];
+      try {
+        const rows = await dbAll("SELECT delta_cents, balance_after_cents, reason, created_at FROM wallet_ledger WHERE user_id=? ORDER BY created_at DESC LIMIT 50", [uid]);
+        logs = rows.map(function (r) {
+          const dc = parseInt(r[0], 10) || 0;
+          const ba = parseInt(r[1], 10) || 0;
+          return { deltaCents: dc, delta: dc / 100, balanceAfterCents: ba, balanceAfter: ba / 100, reason: String(r[2] || ""), createdAt: String(r[3] || "") };
+        });
+      } catch (e) {}
+      const bal = cents / 100;
+      return {
+        ok: true, bound: true, rate: WALLET_RATE_CNY,
+        balanceCents: cents,
+        balance: Math.round(bal * 100) / 100,
+        rmb: Math.round(bal * WALLET_RATE_CNY * 100) / 100,
+        docNoMasked: _walletMaskDoc(doc[0]),
+        holderName: String(doc[1] || ""),
+        boundAt: String(doc[2] || ""),
+        logs: logs
+      };
+    }
+
+    if (path === "/wallet/info" && req.method === "POST") {
+      const bad = verifyActionName("api:wallet/info");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      return jsonResponse(await walletSnapshot(s.username));
+    }
+
+    if (path === "/wallet/bind" && req.method === "POST") {
+      const bad = verifyActionName("api:wallet/bind");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      const userId = String(s.username || "");
+      const body = await bodyJson();
+      const docNo = String((body && body.docNo) || "").trim();
+      const docPassword = String((body && body.docPassword) || "");
+      if (!docNo) return jsonResponse({ error: "请输入玉果个人身份证明文件号码" }, 400);
+      if (docNo.length > 64) return jsonResponse({ error: "身份证明文件号码格式不正确" }, 400);
+      if (!docPassword) return jsonResponse({ error: "请输入玉果个人身份证明文件使用密码" }, 400);
+      if (await guardRate("wallet_bind:" + userId, 10, 600)) {
+        return jsonResponse({ error: "尝试次数过多，请 10 分钟后再试" }, 429);
+      }
+      const doc = await dbOne("SELECT doc_no, pw_hash, bound_user_id, status FROM yuguo_id_docs WHERE doc_no=?", [docNo]);
+      if (!doc || String(doc[3] || "active") === "revoked") {
+        logAudit("WALLET_BIND", userId, "yuguo_id_docs", docNo, "绑定失败：身份证明文件不存在", "/wallet/bind", "", "failed");
+        return jsonResponse({ error: "玉果个人身份证明文件号码不存在，请联系客服登记" }, 400);
+      }
+      const boundTo = String(doc[2] || "");
+      if (boundTo && boundTo !== userId) {
+        logAudit("WALLET_BIND", userId, "yuguo_id_docs", docNo, "绑定失败：文件已绑定其他账号", "/wallet/bind", "", "failed");
+        return jsonResponse({ error: "该身份证明文件已绑定其他玉国账号" }, 409);
+      }
+      const vr = await verifyPasswordHash(docPassword, String(doc[1] || ""));
+      if (!vr.ok) {
+        logAudit("WALLET_BIND", userId, "yuguo_id_docs", docNo, "绑定失败：使用密码错误", "/wallet/bind", "", "failed");
+        return jsonResponse({ error: "玉果个人身份证明文件使用密码错误" }, 400);
+      }
+      // 一个玉国账号只能绑定一份身份证明文件
+      const myDoc = await dbOne("SELECT doc_no FROM yuguo_id_docs WHERE bound_user_id=? LIMIT 1", [userId]);
+      if (myDoc && String(myDoc[0]) !== docNo) {
+        return jsonResponse({ error: "当前账号已绑定其他玉果个人身份证明文件，如需更换请联系客服" }, 409);
+      }
+      const now = new Date().toISOString();
+      if (boundTo !== userId) {
+        // 条件更新：只有仍未绑定时才写入，避免并发下重复绑定
+        await execTurso(
+          "UPDATE yuguo_id_docs SET bound_user_id=?, bound_at=?, updated_at=? WHERE doc_no=? AND (bound_user_id='' OR bound_user_id IS NULL)",
+          [userId, now, now, docNo]
+        );
+        const chk = await dbOne("SELECT bound_user_id FROM yuguo_id_docs WHERE doc_no=?", [docNo]);
+        if (!chk || String(chk[0] || "") !== userId) {
+          return jsonResponse({ error: "该身份证明文件已绑定其他玉国账号" }, 409);
+        }
+      }
+      try {
+        await execTurso("INSERT OR IGNORE INTO wallet_accounts (user_id, balance_cents, created_at, updated_at) VALUES (?,0,?,?)", [userId, now, now]);
+      } catch (e) {}
+      logAudit("WALLET_BIND", userId, "yuguo_id_docs", docNo, "绑定玉果个人身份证明成功", "/wallet/bind", "", "ok");
+      return jsonResponse(await walletSnapshot(userId));
+    }
+
+    if (path === "/wallet/admin/list" && req.method === "POST") {
+      const bad = verifyActionName("api:wallet/admin/list");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      if (s.role !== "admin") return jsonResponse({ error: "无权访问" }, 403);
+      const rows = await dbAll(
+        "SELECT d.bound_user_id, COALESCE(w.balance_cents, 0) AS balance_cents, COALESCE(w.updated_at, d.bound_at) AS updated_at, d.doc_no, d.holder_name, d.bound_at " +
+        "FROM yuguo_id_docs d LEFT JOIN wallet_accounts w ON w.user_id = d.bound_user_id " +
+        "WHERE d.bound_user_id IS NOT NULL AND d.bound_user_id <> '' ORDER BY d.bound_at DESC LIMIT 1000", []
+      );
+      const wallets = rows.map(function (r) {
+        const cents = Math.max(0, parseInt(r[1], 10) || 0);
+        return {
+          userId: String(r[0] || ""), balanceCents: cents, balance: cents / 100, rmb: (cents / 100) * WALLET_RATE_CNY,
+          updatedAt: String(r[2] || ""), docNo: String(r[3] || ""), holderName: String(r[4] || ""), boundAt: String(r[5] || "")
+        };
+      });
+      return jsonResponse({ ok: true, rate: WALLET_RATE_CNY, wallets: wallets });
+    }
+
+    if (path === "/wallet/admin/adjust" && req.method === "POST") {
+      const bad = verifyActionName("api:wallet/admin/adjust");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      if (s.role !== "admin") return jsonResponse({ error: "无权操作" }, 403);
+      const body = await bodyJson();
+      const username = String((body && body.username) || "").trim();
+      const amount = Number((body && body.amount));
+      const reason = String((body && body.reason) || "").trim().slice(0, 100);
+      if (!username) return jsonResponse({ error: "缺少用户名" }, 400);
+      if (!isFinite(amount) || amount === 0) return jsonResponse({ error: "请输入有效的玉币数量（可为负数表示扣减）" }, 400);
+      if (Math.abs(amount) > 10000000) return jsonResponse({ error: "数量超出允许范围" }, 400);
+      const cents = Math.round(amount * 100);
+      const doc = await dbOne("SELECT doc_no FROM yuguo_id_docs WHERE bound_user_id=? LIMIT 1", [username]);
+      if (!doc) return jsonResponse({ error: "该用户尚未绑定玉果个人身份证明，无法调整钱包" }, 400);
+      const now = new Date().toISOString();
+      let w = await dbOne("SELECT balance_cents FROM wallet_accounts WHERE user_id=? LIMIT 1", [username]);
+      if (!w) {
+        try { await execTurso("INSERT OR IGNORE INTO wallet_accounts (user_id, balance_cents, created_at, updated_at) VALUES (?,0,?,?)", [username, now, now]); } catch (e) {}
+        w = [0];
+      }
+      const cur = Math.max(0, parseInt(w[0], 10) || 0);
+      if (cur + cents < 0) {
+        return jsonResponse({ error: "余额不足，不能扣成负数（当前 " + (cur / 100) + " 玉币）" }, 400);
+      }
+      await execTurso("UPDATE wallet_accounts SET balance_cents=?, updated_at=? WHERE user_id=?", [cur + cents, now, username]);
+      const afterRow = await dbOne("SELECT balance_cents FROM wallet_accounts WHERE user_id=? LIMIT 1", [username]);
+      const after = Math.max(0, parseInt(afterRow ? afterRow[0] : cur + cents, 10) || 0);
+      await walletLedgerAdd(username, cents, after, reason || (cents > 0 ? "客服充值" : "管理员扣减"), s.username);
+      logAudit("WALLET_ADJUST", s.username, "wallet_accounts", username,
+        "调整玉币 " + (cents >= 0 ? "+" : "") + (cents / 100) + " 玉币" + (reason ? ("：" + reason) : ""),
+        "/wallet/admin/adjust", "", "ok");
+      return jsonResponse({ ok: true, username: username, balanceCents: after, balance: after / 100, rmb: (after / 100) * WALLET_RATE_CNY });
+    }
+
+    if (path === "/wallet/admin/docs/list" && req.method === "POST") {
+      const bad = verifyActionName("api:wallet/admin/docs/list");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      if (s.role !== "admin") return jsonResponse({ error: "无权访问" }, 403);
+      const rows = await dbAll(
+        "SELECT doc_no, holder_name, bound_user_id, bound_at, status, created_at, updated_at FROM yuguo_id_docs ORDER BY created_at DESC LIMIT 1000", []
+      );
+      const docs = rows.map(function (r) {
+        return {
+          docNo: String(r[0] || ""), holderName: String(r[1] || ""), boundUserId: String(r[2] || ""),
+          boundAt: String(r[3] || ""), status: String(r[4] || "active"), createdAt: String(r[5] || ""), updatedAt: String(r[6] || "")
+        };
+      });
+      return jsonResponse({ ok: true, docs: docs });
+    }
+
+    if (path === "/wallet/admin/docs/save" && req.method === "POST") {
+      const bad = verifyActionName("api:wallet/admin/docs/save");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      if (s.role !== "admin") return jsonResponse({ error: "无权操作" }, 403);
+      const body = await bodyJson();
+      const docNo = String((body && body.docNo) || "").trim();
+      const docPassword = String((body && body.docPassword) || "");
+      const holderName = (body && body.holderName != null) ? String(body.holderName).trim().slice(0, 60) : null;
+      if (!docNo) return jsonResponse({ error: "请输入玉果个人身份证明文件号码" }, 400);
+      if (docNo.length > 64) return jsonResponse({ error: "身份证明文件号码过长" }, 400);
+      const now = new Date().toISOString();
+      const existing = await dbOne("SELECT doc_no FROM yuguo_id_docs WHERE doc_no=?", [docNo]);
+      if (existing) {
+        if (!docPassword && holderName === null) return jsonResponse({ error: "请填写使用密码或持有人姓名" }, 400);
+        if (docPassword) {
+          if (docPassword.length < 4) return jsonResponse({ error: "使用密码至少 4 位" }, 400);
+          const h = await hashPassword(docPassword);
+          await execTurso("UPDATE yuguo_id_docs SET pw_hash=?, updated_at=? WHERE doc_no=?", [h, now, docNo]);
+        }
+        if (holderName !== null) {
+          await execTurso("UPDATE yuguo_id_docs SET holder_name=?, updated_at=? WHERE doc_no=?", [holderName, now, docNo]);
+        }
+        logAudit("WALLET_DOC_UPDATE", s.username, "yuguo_id_docs", docNo, "更新玉果身份证明文件" + (docPassword ? "（含重置使用密码）" : ""), "/wallet/admin/docs/save", "", "ok");
+        return jsonResponse({ ok: true, updated: true, docNo: docNo });
+      }
+      if (docPassword.length < 4) return jsonResponse({ error: "使用密码至少 4 位" }, 400);
+      const h = await hashPassword(docPassword);
+      await execTurso(
+        "INSERT INTO yuguo_id_docs (doc_no, pw_hash, holder_name, bound_user_id, bound_at, status, created_at, updated_at) VALUES (?,?,?,'','','active',?,?)",
+        [docNo, h, holderName || "", now, now]
+      );
+      logAudit("WALLET_DOC_CREATE", s.username, "yuguo_id_docs", docNo, "新增玉果身份证明文件", "/wallet/admin/docs/save", "", "ok");
+      return jsonResponse({ ok: true, created: true, docNo: docNo });
+    }
+
+    if (path === "/wallet/admin/docs/delete" && req.method === "POST") {
+      const bad = verifyActionName("api:wallet/admin/docs/delete");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      if (s.role !== "admin") return jsonResponse({ error: "无权操作" }, 403);
+      const body = await bodyJson();
+      const docNo = String((body && body.docNo) || "").trim();
+      if (!docNo) return jsonResponse({ error: "缺少身份证明文件号码" }, 400);
+      const doc = await dbOne("SELECT bound_user_id FROM yuguo_id_docs WHERE doc_no=?", [docNo]);
+      if (!doc) return jsonResponse({ error: "身份证明文件不存在" }, 404);
+      if (doc[0]) return jsonResponse({ error: "该身份证明文件已绑定用户，无法删除" }, 409);
+      await execTurso("DELETE FROM yuguo_id_docs WHERE doc_no=?", [docNo]);
+      logAudit("WALLET_DOC_DELETE", s.username, "yuguo_id_docs", docNo, "删除玉果身份证明文件", "/wallet/admin/docs/delete", "", "ok");
+      return jsonResponse({ ok: true, deleted: true });
     }
 
     if (path === "/account/info" && req.method === "POST") {
