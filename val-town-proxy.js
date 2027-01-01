@@ -1439,7 +1439,7 @@ export default async function (req) {
       const plainPassword = body && typeof body.password === "string" ? body.password : "";
       const legacyPasswordHash = body && typeof body.passwordHash === "string" ? body.passwordHash : "";
       if (!username || typeof username !== "string" || username.length > 50) {
-        return jsonResponse({ error: "缺少合法 username" }, 400);
+        return jsonResponse({ error: "缺少合法 username", code: "MISSING_USERNAME" }, 400);
       }
       const isAdmin = String(roleInput || "") === "admin";
       const { ip, ua } = getClientInfo();
@@ -1472,12 +1472,12 @@ export default async function (req) {
         const tsr = await verifyTurnstile(body.turnstileToken, ip);
         if (!tsr.ok) {
           logAudit("LOGIN_TURNSTILE_FAILED", username, "sessions", "", tsr.error || "人机验证失败", "/login", "", "fail");
-          return jsonResponse({ error: tsr.error, turnstileFailed: !tsr.unavailable }, tsr.unavailable ? 503 : 403);
+          return jsonResponse({ error: tsr.error, code: "TURNSTILE_FAILED", turnstileFailed: !tsr.unavailable }, tsr.unavailable ? 503 : 403);
         }
       }
 
       if (!plainPassword && !legacyPasswordHash) {
-        return jsonResponse({ error: "请输入密码" }, 400);
+        return jsonResponse({ error: "请输入密码", code: "MISSING_PASSWORD" }, 400);
       }
 
       let valid = false;
@@ -1535,7 +1535,8 @@ export default async function (req) {
         const lockedNow = remaining <= 0;
         return jsonResponse({
           error: lockedNow ? "登录失败次数过多，请 15 分钟后再试" : ("用户名或密码错误，还可尝试 " + remaining + " 次"),
-          locked: lockedNow, retryAfter: lockedNow ? 900 : 0, remaining: remaining
+          locked: lockedNow, retryAfter: lockedNow ? 900 : 0, remaining: remaining,
+          code: lockedNow ? "LOGIN_LOCKED" : "INVALID_CREDENTIALS"
         }, lockedNow ? 429 : 401);
       }
       clearLoginFail(loginKey);
@@ -1566,7 +1567,7 @@ export default async function (req) {
       if (!isAdmin && isRegionRestricted(country) && !(body && body.regionAcknowledged === true)) {
         let regionToken = "";
         try { regionToken = await issueRegionContinueToken(dbUser.username); } catch (e) {}
-        if (!regionToken) return jsonResponse({ error: "登录失败，请稍后重试" }, 500);
+        if (!regionToken) return jsonResponse({ error: "登录失败，请稍后重试", code: "SERVER_ERROR" }, 500);
         logAudit("LOGIN_REGION_NOTICE", dbUser.username, "users", dbUser.username, "地区提示待确认 " + String(country), "/login", "", "ok");
         return jsonResponse({
           error: "根据服务规则，我们目前暂不向您所在地区提供服务；如仍要继续登录，请在提示页确认。",
