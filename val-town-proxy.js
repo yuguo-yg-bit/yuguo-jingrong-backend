@@ -352,7 +352,7 @@ export default async function (req) {
     }
 
  if (path === "/health") {
-      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-stable-20270101-b" });
+      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-stable-20270101-c" });
     }
 
     // ========== 国家/地区判断（用于地区限制） ==========
@@ -1595,9 +1595,10 @@ export default async function (req) {
         actionToken: actionIssued ? actionIssued.token : "",
         actionExpiresAt: actionIssued ? actionIssued.expiresAt : "",
         actionExpiresIn: actionIssued ? actionIssued.expiresIn : 0,
-        userHash: actionIssued ? actionIssued.userHash : ""
+        userHash: actionIssued ? actionIssued.userHash : "",
+        token: session.token,
+        expiresAt: session.expiresAt
       };
-      if (!cookieMode) { respBody.token = session.token; respBody.expiresAt = session.expiresAt; }
       return jsonResponse(respBody, 200, respHeaders);
     }
 
@@ -1631,7 +1632,9 @@ export default async function (req) {
         actionToken: session2.actionIssued ? session2.actionIssued.token : "",
         actionExpiresAt: session2.actionIssued ? session2.actionIssued.expiresAt : "",
         actionExpiresIn: session2.actionIssued ? session2.actionIssued.expiresIn : 0,
-        userHash: session2.actionIssued ? session2.actionIssued.userHash : ""
+        userHash: session2.actionIssued ? session2.actionIssued.userHash : "",
+        token: session2.token,
+        expiresAt: session2.expiresAt
       }, 200, { "Set-Cookie": sessionCookieHeader("user", session2.token, 7 * 24 * 3600) });
     }
 
