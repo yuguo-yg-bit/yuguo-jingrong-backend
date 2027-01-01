@@ -2619,7 +2619,7 @@ export default async function (req) {
 
     // ========== 玉国虚拟个人钱包 ==========
     // 玉币是玉国虚拟国度内的虚构虚拟币（1 玉币 = 10 元人民币仅作站内换算展示，非真实货币）。
-    // 用户首次进入工作台必须绑定「玉果个人身份证明文件号码 + 使用密码」后才能使用钱包；
+    // 用户首次进入工作台必须绑定「玉国个人身份证明文件号码 + 使用密码」后才能使用钱包；
     // 余额只能由管理员/客服在后台调整，前端不提供任何直接改余额的通道。
     const WALLET_RATE_CNY = 10;
     function _walletMaskDoc(docNo) {
@@ -2685,16 +2685,16 @@ export default async function (req) {
       const body = await bodyJson();
       const docNo = String((body && body.docNo) || "").trim();
       const docPassword = String((body && body.docPassword) || "");
-      if (!docNo) return jsonResponse({ error: "请输入玉果个人身份证明文件号码" }, 400);
+      if (!docNo) return jsonResponse({ error: "请输入玉国个人身份证明文件号码" }, 400);
       if (docNo.length > 64) return jsonResponse({ error: "身份证明文件号码格式不正确" }, 400);
-      if (!docPassword) return jsonResponse({ error: "请输入玉果个人身份证明文件使用密码" }, 400);
+      if (!docPassword) return jsonResponse({ error: "请输入玉国个人身份证明文件使用密码" }, 400);
       if (await guardRate("wallet_bind:" + userId, 10, 600)) {
         return jsonResponse({ error: "尝试次数过多，请 10 分钟后再试" }, 429);
       }
       const doc = await dbOne("SELECT doc_no, pw_hash, bound_user_id, status FROM yuguo_id_docs WHERE doc_no=?", [docNo]);
       if (!doc || String(doc[3] || "active") === "revoked") {
         logAudit("WALLET_BIND", userId, "yuguo_id_docs", docNo, "绑定失败：身份证明文件不存在", "/wallet/bind", "", "failed");
-        return jsonResponse({ error: "玉果个人身份证明文件号码不存在，请联系客服登记" }, 400);
+        return jsonResponse({ error: "玉国个人身份证明文件号码不存在，请联系客服登记" }, 400);
       }
       const boundTo = String(doc[2] || "");
       if (boundTo && boundTo !== userId) {
@@ -2704,12 +2704,12 @@ export default async function (req) {
       const vr = await verifyPasswordHash(docPassword, String(doc[1] || ""));
       if (!vr.ok) {
         logAudit("WALLET_BIND", userId, "yuguo_id_docs", docNo, "绑定失败：使用密码错误", "/wallet/bind", "", "failed");
-        return jsonResponse({ error: "玉果个人身份证明文件使用密码错误" }, 400);
+        return jsonResponse({ error: "玉国个人身份证明文件使用密码错误" }, 400);
       }
       // 一个玉国账号只能绑定一份身份证明文件
       const myDoc = await dbOne("SELECT doc_no FROM yuguo_id_docs WHERE bound_user_id=? LIMIT 1", [userId]);
       if (myDoc && String(myDoc[0]) !== docNo) {
-        return jsonResponse({ error: "当前账号已绑定其他玉果个人身份证明文件，如需更换请联系客服" }, 409);
+        return jsonResponse({ error: "当前账号已绑定其他玉国个人身份证明文件，如需更换请联系客服" }, 409);
       }
       const now = new Date().toISOString();
       if (boundTo !== userId) {
@@ -2726,7 +2726,7 @@ export default async function (req) {
       try {
         await execTurso("INSERT OR IGNORE INTO wallet_accounts (user_id, balance_cents, created_at, updated_at) VALUES (?,0,?,?)", [userId, now, now]);
       } catch (e) {}
-      logAudit("WALLET_BIND", userId, "yuguo_id_docs", docNo, "绑定玉果个人身份证明成功", "/wallet/bind", "", "ok");
+      logAudit("WALLET_BIND", userId, "yuguo_id_docs", docNo, "绑定玉国个人身份证明成功", "/wallet/bind", "", "ok");
       return jsonResponse(await walletSnapshot(userId));
     }
 
@@ -2766,7 +2766,7 @@ export default async function (req) {
       if (Math.abs(amount) > 10000000) return jsonResponse({ error: "数量超出允许范围" }, 400);
       const cents = Math.round(amount * 100);
       const doc = await dbOne("SELECT doc_no FROM yuguo_id_docs WHERE bound_user_id=? LIMIT 1", [username]);
-      if (!doc) return jsonResponse({ error: "该用户尚未绑定玉果个人身份证明，无法调整钱包" }, 400);
+      if (!doc) return jsonResponse({ error: "该用户尚未绑定玉国个人身份证明，无法调整钱包" }, 400);
       const now = new Date().toISOString();
       let w = await dbOne("SELECT balance_cents FROM wallet_accounts WHERE user_id=? LIMIT 1", [username]);
       if (!w) {
@@ -2815,7 +2815,7 @@ export default async function (req) {
       const docNo = String((body && body.docNo) || "").trim();
       const docPassword = String((body && body.docPassword) || "");
       const holderName = (body && body.holderName != null) ? String(body.holderName).trim().slice(0, 60) : null;
-      if (!docNo) return jsonResponse({ error: "请输入玉果个人身份证明文件号码" }, 400);
+      if (!docNo) return jsonResponse({ error: "请输入玉国个人身份证明文件号码" }, 400);
       if (docNo.length > 64) return jsonResponse({ error: "身份证明文件号码过长" }, 400);
       const now = new Date().toISOString();
       const existing = await dbOne("SELECT doc_no FROM yuguo_id_docs WHERE doc_no=?", [docNo]);
@@ -2829,7 +2829,7 @@ export default async function (req) {
         if (holderName !== null) {
           await execTurso("UPDATE yuguo_id_docs SET holder_name=?, updated_at=? WHERE doc_no=?", [holderName, now, docNo]);
         }
-        logAudit("WALLET_DOC_UPDATE", s.username, "yuguo_id_docs", docNo, "更新玉果身份证明文件" + (docPassword ? "（含重置使用密码）" : ""), "/wallet/admin/docs/save", "", "ok");
+        logAudit("WALLET_DOC_UPDATE", s.username, "yuguo_id_docs", docNo, "更新玉国身份证明文件" + (docPassword ? "（含重置使用密码）" : ""), "/wallet/admin/docs/save", "", "ok");
         return jsonResponse({ ok: true, updated: true, docNo: docNo });
       }
       if (docPassword.length < 4) return jsonResponse({ error: "使用密码至少 4 位" }, 400);
@@ -2838,7 +2838,7 @@ export default async function (req) {
         "INSERT INTO yuguo_id_docs (doc_no, pw_hash, holder_name, bound_user_id, bound_at, status, created_at, updated_at) VALUES (?,?,?,'','','active',?,?)",
         [docNo, h, holderName || "", now, now]
       );
-      logAudit("WALLET_DOC_CREATE", s.username, "yuguo_id_docs", docNo, "新增玉果身份证明文件", "/wallet/admin/docs/save", "", "ok");
+      logAudit("WALLET_DOC_CREATE", s.username, "yuguo_id_docs", docNo, "新增玉国身份证明文件", "/wallet/admin/docs/save", "", "ok");
       return jsonResponse({ ok: true, created: true, docNo: docNo });
     }
 
@@ -2855,7 +2855,7 @@ export default async function (req) {
       if (!doc) return jsonResponse({ error: "身份证明文件不存在" }, 404);
       if (doc[0]) return jsonResponse({ error: "该身份证明文件已绑定用户，无法删除" }, 409);
       await execTurso("DELETE FROM yuguo_id_docs WHERE doc_no=?", [docNo]);
-      logAudit("WALLET_DOC_DELETE", s.username, "yuguo_id_docs", docNo, "删除玉果身份证明文件", "/wallet/admin/docs/delete", "", "ok");
+      logAudit("WALLET_DOC_DELETE", s.username, "yuguo_id_docs", docNo, "删除玉国身份证明文件", "/wallet/admin/docs/delete", "", "ok");
       return jsonResponse({ ok: true, deleted: true });
     }
 
