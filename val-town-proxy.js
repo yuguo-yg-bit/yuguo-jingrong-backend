@@ -352,7 +352,7 @@ export default async function (req) {
     }
 
  if (path === "/health") {
-      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-stable-20270101-a" });
+      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-stable-20270101-b" });
     }
 
     // ========== 国家/地区判断（用于地区限制） ==========
