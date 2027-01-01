@@ -144,6 +144,41 @@ async function mailDiagnose(params) {
   return out;
 }
 
+// 校验管理员会话（仅允许后台管理员调用诊断接口）
+async function verifyAdminSessionToken(token) {
+  const api = String(process.env.TURSO_API_URL || "").trim();
+  const tok = String(process.env.TURSO_RW_TOKEN || "").trim();
+  const t = String(token || "").trim();
+  if (!api || !tok || !t) return false;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(function () { controller.abort(); }, 6000);
+    let r;
+    try {
+      r = await fetch(api, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json" },
+        body: JSON.stringify({ requests: [{ type: "execute", stmt: { sql: "SELECT username, role, expires_at FROM sessions WHERE token=?", args: [{ type: "text", value: t }] } }] }),
+        signal: controller.signal,
+      });
+    } finally { clearTimeout(timer); }
+    if (!r.ok) return false;
+    const d = await r.json().catch(function () { return {}; });
+    const first = d && d.results && d.results[0];
+    const inner = (first && first.response && (first.response.result || first.response.results)) || (first || {});
+    const rows = inner.rows || [];
+    if (!rows.length) return false;
+    const cell = function (row, i) { return (row[i] && typeof row[i] === "object") ? (row[i].value ?? row[i]) : row[i]; };
+    const role = String(cell(rows[0], 1) || "");
+    const exp = String(cell(rows[0], 2) || "");
+    if (role !== "admin") return false;
+    if (exp && new Date(exp).getTime() < Date.now()) return false;
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const body = await readBody(req);
@@ -151,6 +186,14 @@ const server = http.createServer(async (req, res) => {
     const pathname = new URL(request.url).pathname;
 
     if (pathname === "/health/mail-diag") {
+      // 管理后台诊断接口：必须携带有效的管理员会话，否则拒绝（此前无鉴权会暴露邮件通道与日志）
+      const adminTok = firstHeader(req.headers["x-session-token"]) || firstHeader(req.headers["x-admin-token"]);
+      const isAdmin = await verifyAdminSessionToken(adminTok);
+      if (!isAdmin) {
+        res.writeHead(401, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ error: "需要管理员登录" }));
+        return;
+      }
       const data = await mailDiagnose(new URL(request.url).searchParams);
       const origin = String((req.headers && req.headers.origin) || "");
       const allowed = ["https://www.yuguojinrong.cc.cd", "https://yuguojinrong.cc.cd", "https://yuguo-yg-bit.github.io", "https://yuguoygbit.github.io"];

@@ -8,6 +8,7 @@ let _mailDiagReady = false;
 let _forgotSchemaReady = false;
 
 import { codeEmailHtml, codeEmailText } from "./email-templates.js";
+import { isRateLimited } from "./security/core.js";
 
 // 邮件发送统一改为原生 fetch + 超时控制，避免 SDK 或慢平台把接口拖到网关超时（表现为 Failed to fetch）
 async function fetchWithTimeout(url, options, timeoutMs) {
@@ -75,6 +76,11 @@ export default async function (req) {
 
   const url = new URL(req.url);
   const path = url.pathname;
+
+  // 客户端 IP（忘记密码接口的限流维度）
+  let _clientIp = req.headers.get("cf-connecting-ip") || req.headers.get("x-real-ip") || req.headers.get("x-forwarded-for") || "";
+  if (_clientIp.indexOf(",") > -1) _clientIp = _clientIp.split(",")[0].trim();
+  _clientIp = String(_clientIp || "unknown").slice(0, 80);
 
   try {
     // ========== 密码哈希 ==========
@@ -178,6 +184,14 @@ export default async function (req) {
       const emailLower = email.toLowerCase();
       const now = new Date().toISOString();
 
+      // 限流：同一 IP 15 分钟最多 15 次，同一邮箱 15 分钟最多 3 次，防刷验证码邮件 / 撞库
+      if (await isRateLimited(execTurso, "forgot:ip:" + _clientIp, 15, 900)) {
+        return jsonResponse({ error: "请求过于频繁，请稍后再试" }, 429);
+      }
+      if (await isRateLimited(execTurso, "forgot:em:" + emailLower, 3, 900)) {
+        return jsonResponse({ error: "验证码发送过于频繁，请稍后再试" }, 429);
+      }
+
       const { data: userCheck } = await execTurso(
         "SELECT username FROM registrations WHERE (oauth_email=? OR email=?) AND review_status='approved' LIMIT 1",
         [emailLower, emailLower]
@@ -263,7 +277,7 @@ export default async function (req) {
     // ========== 忘记密码 — 验证码校验 + 重置密码 ==========
     if (path === "/oauth/email/reset-password" && req.method === "POST") {
       const { email, code, newPassword, newPasswordHash } = await req.json();
-      if (!email || !code || !newPassword) return jsonResponse({ error: "缺少必填字段" }, 400);
+      if (!email || !code || typeof newPassword !== "string" || !newPassword) return jsonResponse({ error: "缺少必填字段" }, 400);
       if (newPassword.length < 8 || !/[A-Za-z]/.test(newPassword) || !/\d/.test(newPassword)) {
         return jsonResponse({ error: "新密码至少 8 位，且必须包含字母和数字" }, 400);
       }
@@ -271,6 +285,12 @@ export default async function (req) {
 
       const emailLower = email.toLowerCase();
       const now = new Date().toISOString();
+
+      // 限流：同一 IP / 邮箱 15 分钟内的重置尝试次数，防验证码爆破
+      if (await isRateLimited(execTurso, "reset:ip:" + _clientIp, 30, 900) ||
+          await isRateLimited(execTurso, "reset:em:" + emailLower, 10, 900)) {
+        return jsonResponse({ error: "尝试过于频繁，请稍后再试" }, 429);
+      }
 
       const { data: verData } = await execTurso(
         "SELECT code, created_at, attempts FROM email_verifications WHERE email=? AND code=? AND status='pending' AND purpose='reset'",

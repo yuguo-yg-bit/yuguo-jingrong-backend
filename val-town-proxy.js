@@ -712,7 +712,23 @@ export default async function (req) {
   "risk.update": { sql: "INSERT OR REPLACE INTO risk_control (id, monthly_budget, monthly_spent, per_user_monthly_cap, per_ticket_cap, rare_pool_open, month_key, updated_at) VALUES ('global',?,?,?,?,?,?,?)", auth: "admin" },
   "monthly.get": { sql: "SELECT * FROM user_monthly_rewards WHERE user_id=? AND month_key=? LIMIT 1", auth: "user", owner: 0 },
   "monthly.add": { sql: "INSERT INTO user_monthly_rewards (id, user_id, month_key, total_reward, draw_count, updated_at) VALUES (?,?,?,?,1,?) ON CONFLICT(id) DO UPDATE SET total_reward = total_reward + ?, draw_count = draw_count + 1, updated_at=?", auth: "admin" },
-  "users.create_account": { sql: "INSERT INTO users (id, password_hash, points, sign_ins, last_sign_in, streak_days, frozen, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)", auth: "user", owner: 0 },
+  // 建账号：普通用户只能为自己建，且积分/签到/冻结等敏感字段一律由服务端写安全初始值，防止自填积分
+  "users.create_account": { auth: "user", owner: 0, run: async function (p, sess) {
+    var id = String(p[0] || "");
+    var now = new Date().toISOString();
+    var pw = (sess.role === "admin") ? String(p[1] || "") : "";
+    var pts = (sess.role === "admin") ? (parseInt(p[2], 10) || 0) : 0;
+    var signIns = (sess.role === "admin") ? String(p[3] || "[]") : "[]";
+    var lastIn = (sess.role === "admin") ? String(p[4] || "") : "";
+    var streak = (sess.role === "admin") ? (parseInt(p[5], 10) || 0) : 0;
+    var frozen = (sess.role === "admin") ? (parseInt(p[6], 10) || 0) : 0;
+    var r = await execTurso(
+      "INSERT INTO users (id, password_hash, points, sign_ins, last_sign_in, streak_days, frozen, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      [id, pw, pts, signIns, lastIn, streak, frozen, String(p[7] || now), String(p[8] || now)]
+    );
+    if (!r.ok) return { ok: false, error: "创建失败" };
+    return { ok: true, affectedRowCount: 1 };
+  } },
   // 积分展示流水由 /points/action 服务端写入，前端不再自行插入
   "points.log_add": { sql: "INSERT INTO points_records (id, user_id, delta, reason, created_at) VALUES (?,?,?,?,?)", auth: "admin" },
   "users.signin_update": { sql: "UPDATE users SET sign_ins = ?, last_sign_in = ?, streak_days = ?, updated_at = ? WHERE id = ?", auth: "admin", owner: 4 },
