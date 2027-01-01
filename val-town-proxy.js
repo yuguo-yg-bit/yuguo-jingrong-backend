@@ -709,9 +709,12 @@ export default async function (req) {
   // 改密：仅允许本人或管理员，并强制回收旧会话/旧 OAuth 凭证（改密后旧 Token 立即失效）
   "users.update_password": { auth: "user", owner: 2, run: async function (p, sess) {
     var id = String(p[2] || "");
-    var plain = String(p[0] == null ? "" : p[0]);
-    if (!plain) return { ok: false, error: "缺少新密码" };
-    var hash = await hashPasswordCloud(plain, { pepper: PASSWORD_PEPPER });
+    var input = String(p[0] == null ? "" : p[0]);
+    if (!input) return { ok: false, error: "缺少新密码" };
+    // 兼容旧版前端传来的 SHA-256 摘要；新前端传明文则派生 PBKDF2
+    var hash = /^(sha256\$)?[0-9a-f]{64}$/i.test(input)
+      ? ("sha256$" + input.replace(/^sha256\$/i, ""))
+      : await hashPasswordCloud(input, { pepper: PASSWORD_PEPPER });
     var r = await execTurso("UPDATE users SET password_hash=?, updated_at=? WHERE id=?", [hash, p[1], id]);
     if (!r.ok) return { ok: false, error: "更新失败" };
     await revokeUserSessions(id, sess);
@@ -719,9 +722,11 @@ export default async function (req) {
   } },
   "reg.update_password": { auth: "user", owner: 1, run: async function (p, sess) {
     var username = String(p[1] || "");
-    var plain = String(p[0] == null ? "" : p[0]);
-    if (!plain) return { ok: false, error: "缺少新密码" };
-    var hash = await hashPasswordCloud(plain, { pepper: PASSWORD_PEPPER });
+    var input = String(p[0] == null ? "" : p[0]);
+    if (!input) return { ok: false, error: "缺少新密码" };
+    var hash = /^(sha256\$)?[0-9a-f]{64}$/i.test(input)
+      ? ("sha256$" + input.replace(/^sha256\$/i, ""))
+      : await hashPasswordCloud(input, { pepper: PASSWORD_PEPPER });
     var r = await execTurso("UPDATE registrations SET password_hash=? WHERE username=? AND review_status='approved'", [hash, username]);
     if (!r.ok) return { ok: false, error: "更新失败" };
     try { await execTurso("UPDATE users SET password_hash=?, updated_at=? WHERE id=?", [hash, new Date().toISOString(), username]); } catch (e) {}
@@ -2933,7 +2938,7 @@ export default async function (req) {
     }
 
     // ========== 账号设置：信息 / 换绑邮箱人工审核 / 注销 ==========
-    async function verifyAccountPassword(username, plainPassword) {
+    async function verifyAccountPassword(username, plainPassword, isLegacyDigest) {
       const plain = String(plainPassword || "");
       if (!plain) return { ok: false, error: "请重新输入密码验证" };
       const regRow = await dbOne("SELECT password_hash FROM registrations WHERE username=? AND review_status='approved' LIMIT 1", [username]);
@@ -2943,6 +2948,18 @@ export default async function (req) {
         stored = urow && urow[0] ? String(urow[0]) : "";
       }
       if (!stored) return { ok: false, error: "账户不存在" };
+      if (isLegacyDigest) {
+        // 兼容旧版前端提交的 sha256$ 摘要（等价于口令本身，仅用于平滑过渡）
+        const legacyInput = plain.indexOf("sha256$") === 0 ? plain : ("sha256$" + plain);
+        let ok = false;
+        if (stored.indexOf("pbkdf2$") === 0) {
+          const vr = await verifyPasswordHash(legacyInput, stored, { iterations: 120000 });
+          ok = !!vr.ok;
+        } else if (stored.indexOf("sha256$") === 0) {
+          ok = timingSafeEqual(stored, legacyInput);
+        }
+        return ok ? { ok: true } : { ok: false, error: "密码不正确" };
+      }
       const vr = await verifyPasswordCloud(plain, stored, { kind: "user", username: username, pepper: PASSWORD_PEPPER });
       if (!vr.ok) return { ok: false, error: "密码不正确" };
       if (vr.needsUpgrade) {
@@ -3315,7 +3332,7 @@ export default async function (req) {
       const s = await requireSession();
       if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
       const body = await bodyJson();
-      const vr = await verifyAccountPassword(s.username, body.password);
+      const vr = await verifyAccountPassword(s.username, body.password || body.passwordHash, !!body.passwordHash);
       if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
       const email = await getAccountEmail(s.username);
       return jsonResponse({ ok: true, email: email });
@@ -3327,7 +3344,7 @@ export default async function (req) {
       const s = await requireSession();
       if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
       const body = await bodyJson();
-      const vr = await verifyAccountPassword(s.username, body.password);
+      const vr = await verifyAccountPassword(s.username, body.password || body.passwordHash, !!body.passwordHash);
       if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
       const email = (await getAccountEmail(s.username)).toLowerCase();
       if (!email) return jsonResponse({ ok: true, codeSent: false, manualReviewAvailable: true, message: "当前账号未绑定邮箱，无法发送验证码，请提交人工审核" });
@@ -3360,7 +3377,7 @@ export default async function (req) {
       const s = await requireSession();
       if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
       const body = await bodyJson();
-      const vr = await verifyAccountPassword(s.username, body.password);
+      const vr = await verifyAccountPassword(s.username, body.password || body.passwordHash, !!body.passwordHash);
       if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
       const email = (await getAccountEmail(s.username)).toLowerCase();
       const code = String(body.code || "").trim();
@@ -3384,7 +3401,7 @@ export default async function (req) {
       const s = await requireSession();
       if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
       const body = await bodyJson();
-      const vr = await verifyAccountPassword(s.username, body.password);
+      const vr = await verifyAccountPassword(s.username, body.password || body.passwordHash, !!body.passwordHash);
       if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
       const pendingVouchers = await countPendingVouchers(s.username);
       return jsonResponse({ ok: true, pendingVouchers: pendingVouchers });
@@ -3399,7 +3416,7 @@ export default async function (req) {
       if (String(body.confirmation || "").trim() !== "我已经确认注销") {
         return jsonResponse({ error: "确认文字不正确，请输入：我已经确认注销" }, 400);
       }
-      const vr = await verifyAccountPassword(s.username, body.password);
+      const vr = await verifyAccountPassword(s.username, body.password || body.passwordHash, !!body.passwordHash);
       if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
       const email = (await getAccountEmail(s.username)).toLowerCase();
       const code = String(body.code || "").trim();
@@ -3427,7 +3444,7 @@ export default async function (req) {
       if (String(body.confirmation || "").trim() !== "我已经确认注销") {
         return jsonResponse({ error: "确认文字不正确，请输入：我已经确认注销" }, 400);
       }
-      const vr = await verifyAccountPassword(s.username, body.password);
+      const vr = await verifyAccountPassword(s.username, body.password || body.passwordHash, !!body.passwordHash);
       if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
       const pendingVouchers = await countPendingVouchers(s.username);
       if (pendingVouchers > 0) {
