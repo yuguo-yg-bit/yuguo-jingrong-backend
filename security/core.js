@@ -32,8 +32,9 @@ export function corsHeaders(origin, allowList) {
   if (!o || allow.indexOf(o) === -1) return {};
   return {
     "Access-Control-Allow-Origin": o,
+    "Access-Control-Allow-Credentials": "true",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-Session-Token, X-Auth-Token, X-Request-Signature, X-Request-Timestamp, If-None-Match",
+    "Access-Control-Allow-Headers": "Content-Type, X-Session-Token, X-Session-Kind, X-Session-Mode, X-Auth-Token, X-Request-Signature, X-Request-Timestamp, If-None-Match",
     "Access-Control-Expose-Headers": "ETag",
     "Access-Control-Max-Age": "600",
     "Vary": "Origin",

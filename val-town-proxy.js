@@ -10,6 +10,44 @@ import {
   issueActionToken, verifyActionEnvelope, sha256Hex,
 } from "./security/core.js";
 import { codeEmailHtml, codeEmailText } from "./email-templates.js";
+import {
+  hashPassword as hashPasswordCloud,
+  verifyPassword as verifyPasswordCloud,
+} from "./security/passwords.js";
+
+// ========== 访问控制配置（全部由后端决定；前端只负责展示结果） ==========
+function parseCsvEnv(name, fallback, upper) {
+  const raw = process.env[name];
+  if (raw === undefined) return (fallback || []).slice();
+  let list = String(raw || "").split(",").map(function (x) { return x.trim(); }).filter(Boolean);
+  if (upper) list = list.map(function (x) { return x.toUpperCase(); });
+  return list;
+}
+function accessConfig() {
+  return {
+    maintenance: String(process.env.SITE_MAINTENANCE || "") === "1",
+    hardBlockedCountries: parseCsvEnv("BLOCKED_COUNTRIES", [], true),
+    regionRestrictedCountries: parseCsvEnv("REGION_RESTRICTED_COUNTRIES", ["CN"], true),
+    whitelistEnabled: String(process.env.WHITELIST_ENABLED || "") === "1",
+    staticBlacklist: parseCsvEnv("STATIC_BLACKLIST", [], false),
+    staticWhitelist: parseCsvEnv("STATIC_WHITELIST", [], false),
+  };
+}
+function parseCookieHeader(header) {
+  const out = {};
+  const raw = String(header || "");
+  if (!raw) return out;
+  raw.split(";").forEach(function (part) {
+    const i = part.indexOf("=");
+    if (i <= 0) return;
+    const k = part.slice(0, i).trim();
+    let v = part.slice(i + 1).trim();
+    if (!k) return;
+    try { v = decodeURIComponent(v); } catch (e) {}
+    out[k] = v;
+  });
+  return out;
+}
 
 let _negativePointsFixed = false;
 let _mailDiagReady = false;
@@ -82,11 +120,11 @@ function rateLimited(ip) {
   return rec.count > RATE_MAX_PER_WINDOW;
 }
 
-function loginBlocked(key) {
+function loginBlocked(key, max) {
   const rec = _LOGIN_FAILS.get(key);
   if (!rec) return false;
   if (Date.now() - rec.first > LOGIN_FAIL_WINDOW_MS) { _LOGIN_FAILS.delete(key); return false; }
-  return rec.count >= LOGIN_FAIL_MAX;
+  return rec.count >= Number(max || LOGIN_FAIL_MAX);
 }
 
 function noteLoginFail(key) {
@@ -95,6 +133,7 @@ function noteLoginFail(key) {
   if (!rec || now - rec.first > LOGIN_FAIL_WINDOW_MS) _LOGIN_FAILS.set(key, { first: now, count: 1 });
   else rec.count++;
   if (_LOGIN_FAILS.size > 10000) _LOGIN_FAILS.clear();
+  return _LOGIN_FAILS.get(key) ? _LOGIN_FAILS.get(key).count : 1;
 }
 
 function clearLoginFail(key) { _LOGIN_FAILS.delete(key); }
@@ -148,6 +187,30 @@ export default async function (req) {
       status,
       headers: baseResponseHeaders(extraHeaders),
     });
+  }
+
+  // ========== HttpOnly 会话 Cookie（跨站 API 域名） ==========
+  function isHttpsRequest() {
+    try { return new URL(req.url).protocol === "https:"; } catch (e) { return true; }
+  }
+  function sessionCookieName(role) {
+    const https = isHttpsRequest();
+    if (role === "admin") return https ? "__Host-jit_admin_sid" : "jit_admin_sid";
+    return https ? "__Host-jit_sid" : "jit_sid";
+  }
+  function sessionCookieHeader(role, token, maxAgeSec) {
+    const https = isHttpsRequest();
+    const maxAge = Number(maxAgeSec || 7 * 24 * 3600);
+    return sessionCookieName(role) + "=" + encodeURIComponent(String(token || "")) +
+      "; Path=/; HttpOnly; " + (https ? "SameSite=None; Secure; " : "SameSite=Lax; ") + "Max-Age=" + maxAge;
+  }
+  function clearSessionCookieHeader(role) {
+    const https = isHttpsRequest();
+    return sessionCookieName(role) + "=; Path=/; HttpOnly; " +
+      (https ? "SameSite=None; Secure; " : "SameSite=Lax; ") + "Max-Age=0";
+  }
+  function requestCookies() {
+    return parseCookieHeader(req.headers.get("cookie") || "");
   }
 
   // ========== ETag 条件缓存（只读接口） ==========
@@ -295,6 +358,20 @@ export default async function (req) {
     // ========== 国家/地区判断（用于地区限制） ==========
     if (path === "/geo") {
       return jsonResponse({ country: await resolveCountryCode(req) });
+    }
+
+    // ========== 全站门禁状态（维护/地区限制由后端决定，前端只负责展示） ==========
+    if (path === "/gate/status" && (req.method === "GET" || req.method === "POST")) {
+      const gcfg = accessConfig();
+      let gcc = "";
+      try { gcc = String(await resolveCountryCode(req) || "").toUpperCase(); } catch (e) {}
+      return jsonResponse({
+        ok: true,
+        maintenance: gcfg.maintenance,
+        geoBlocked: !!gcc && gcfg.hardBlockedCountries.indexOf(gcc) > -1,
+        regionRestricted: !!gcc && gcfg.regionRestrictedCountries.indexOf(gcc) > -1,
+        country: gcc || "UNKNOWN"
+      });
     }
 
     // 表结构自愈：每个进程只执行一次，且并行执行。
@@ -591,46 +668,79 @@ export default async function (req) {
     }
     return { ok: true, affectedRowCount: 1 };
   } },
-  "reg.find_approved": { sql: "SELECT id, username, full_name, review_status, created_at FROM registrations WHERE username=? AND review_status='approved' LIMIT 1", auth: "public" },
-  "reg.find_pending": { sql: "SELECT id, username, created_at FROM registrations WHERE username=? AND review_status='pending' LIMIT 1", auth: "public" },
-  "reg.create": { sql: "INSERT INTO registrations (id, username, password_hash, full_name, birthdate, country, province, city, referrer, review_status, created_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',?)", auth: "public", kdfParams: [2], usernameParam: 1 },
+  "reg.find_approved": { sql: "SELECT id, username, full_name, review_status, created_at FROM registrations WHERE username=? AND review_status='approved' LIMIT 1", auth: "admin" },
+  "reg.find_pending": { sql: "SELECT id, username, created_at FROM registrations WHERE username=? AND review_status='pending' LIMIT 1", auth: "admin" },
+  "reg.create": { auth: "public", usernameParam: 1, run: async function (p) {
+    var plain = String(p[2] == null ? "" : p[2]);
+    if (!plain) return { ok: false, error: "缺少密码" };
+    var hash = await hashPasswordCloud(plain, { pepper: PASSWORD_PEPPER });
+    var r = await execTurso("INSERT INTO registrations (id, username, password_hash, full_name, birthdate, country, province, city, referrer, review_status, created_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',?)",
+      [p[0], p[1], hash, p[3] || "", p[4] || "", p[5] || "", p[6] || "", p[7] || "", p[8] || "", p[9] || new Date().toISOString()]);
+    if (!r.ok) return { ok: false, error: "提交失败" };
+    return { ok: true, affectedRowCount: 1 };
+  } },
   "reg.pending_list": { sql: "SELECT * FROM registrations WHERE review_status='pending' ORDER BY created_at DESC", auth: "admin" },
   "reg.referrals": { sql: "SELECT * FROM registrations WHERE referrer=? AND review_status='approved' ORDER BY created_at DESC", auth: "user", owner: 0 },
   "notif.send": { sql: "INSERT INTO notifications (id, title, content, target_users, created_at) VALUES (?,?,?,?,?)", auth: "admin" },
   "notif.list": { sql: "SELECT * FROM notifications ORDER BY created_at DESC LIMIT 200", auth: "user" },
   "notif.reply": { sql: "INSERT INTO notification_replies (notification_id, username, message, created_at) VALUES (?,?,?,?)", auth: "user", owner: 1 },
   "notif.replies": { sql: "SELECT * FROM notification_replies WHERE notification_id=? ORDER BY created_at ASC", auth: "user" },
-  "vouchers.urgent_mark": { sql: "UPDATE vouchers SET is_urgent=1, urgent_reason=?, urgent_username=?, urgent_time=?, updated_at=? WHERE id=?", auth: "user", owner: 1, voucher: 4 },
+  "vouchers.urgent_mark": { auth: "user", owner: 1, voucher: 4, run: async function (p, sess) {
+    var id = String(p[4] || "");
+    if (sess.role !== "admin") {
+      var ban = await dbOne("SELECT reason, until FROM urgent_blacklist WHERE username=? LIMIT 1", [sess.username]);
+      if (ban) {
+        var until = String(ban[1] || "");
+        var active = (until === "permanent" || !until) || (isFinite(new Date(until).getTime()) && new Date(until).getTime() > Date.now());
+        if (active) return { ok: false, error: "您已被加入加急黑名单，暂时不可申请加急" };
+      }
+      var cur = await dbOne("SELECT status FROM vouchers WHERE id=?", [id]);
+      var st = cur ? String(cur[0] || "") : "";
+      if (cur && ["待审核", "pending", ""].indexOf(st) === -1) {
+        return { ok: false, error: "只能对未审核的凭证申请加急" };
+      }
+    }
+    var r = await execTurso("UPDATE vouchers SET is_urgent=1, urgent_reason=?, urgent_username=?, urgent_time=?, updated_at=? WHERE id=?", p);
+    if (!r.ok) return { ok: false, error: "操作失败" };
+    return { ok: true, affectedRowCount: 1 };
+  } },
   "vouchers.urgent_remove": { sql: "UPDATE vouchers SET is_urgent=0, urgent_reason='', urgent_username='', urgent_time='', updated_at=? WHERE id=?", auth: "user", voucher: 1 },
   "vouchers.urgent_info": { sql: "SELECT is_urgent, urgent_reason, urgent_username, urgent_time FROM vouchers WHERE id=? LIMIT 1", auth: "user", voucher: 0 },
   // 改密：仅允许本人或管理员，并强制回收旧会话/旧 OAuth 凭证（改密后旧 Token 立即失效）
-  "users.update_password": { auth: "user", owner: 2, kdfParams: [0], run: async function (p, sess) {
+  "users.update_password": { auth: "user", owner: 2, run: async function (p, sess) {
     var id = String(p[2] || "");
-    var r = await execTurso("UPDATE users SET password_hash=?, updated_at=? WHERE id=?", [p[0], p[1], id]);
+    var plain = String(p[0] == null ? "" : p[0]);
+    if (!plain) return { ok: false, error: "缺少新密码" };
+    var hash = await hashPasswordCloud(plain, { pepper: PASSWORD_PEPPER });
+    var r = await execTurso("UPDATE users SET password_hash=?, updated_at=? WHERE id=?", [hash, p[1], id]);
     if (!r.ok) return { ok: false, error: "更新失败" };
     await revokeUserSessions(id, sess);
     return { ok: true, affectedRowCount: 1, sessionsRevoked: true };
   } },
-  "reg.update_password": { auth: "user", owner: 1, kdfParams: [0], run: async function (p, sess) {
+  "reg.update_password": { auth: "user", owner: 1, run: async function (p, sess) {
     var username = String(p[1] || "");
-    var r = await execTurso("UPDATE registrations SET password_hash=? WHERE username=? AND review_status='approved'", [p[0], username]);
+    var plain = String(p[0] == null ? "" : p[0]);
+    if (!plain) return { ok: false, error: "缺少新密码" };
+    var hash = await hashPasswordCloud(plain, { pepper: PASSWORD_PEPPER });
+    var r = await execTurso("UPDATE registrations SET password_hash=? WHERE username=? AND review_status='approved'", [hash, username]);
     if (!r.ok) return { ok: false, error: "更新失败" };
+    try { await execTurso("UPDATE users SET password_hash=?, updated_at=? WHERE id=?", [hash, new Date().toISOString(), username]); } catch (e) {}
     await revokeUserSessions(username, sess);
     return { ok: true, affectedRowCount: 1, sessionsRevoked: true };
   } },
   "users.profile": { sql: "SELECT * FROM users WHERE id=? LIMIT 1", auth: "user", owner: 0, strip: ["password_hash"] },
-  "oauth.token_get": { sql: "SELECT * FROM oauth_tokens WHERE token=? LIMIT 1", auth: "public" },
-  "oauth.token_delete": { sql: "DELETE FROM oauth_tokens WHERE token=?", auth: "public" },
-  "oauth.token_touch": { sql: "UPDATE oauth_tokens SET last_used_at=? WHERE token=?", auth: "public" },
+  "oauth.token_get": { sql: "SELECT * FROM oauth_tokens WHERE token=? LIMIT 1", auth: "admin" },
+  "oauth.token_delete": { sql: "DELETE FROM oauth_tokens WHERE token=?", auth: "admin" },
+  "oauth.token_touch": { sql: "UPDATE oauth_tokens SET last_used_at=? WHERE token=?", auth: "admin" },
   "admin_config.get": { sql: "SELECT value FROM admin_config WHERE key=?", auth: "admin" },
   "admin_config.set": { sql: "INSERT OR REPLACE INTO admin_config (key, value, updated_at) VALUES (?,?,?)", auth: "admin" },
   "admin_config.list": { sql: "SELECT key, value FROM admin_config", auth: "admin" },
   "bl.urgent_add": { sql: "INSERT OR REPLACE INTO urgent_blacklist (username, reason, from_time, until, operator, created_at) VALUES (?,?,?,?,?,?)", auth: "admin" },
   "bl.urgent_remove": { sql: "DELETE FROM urgent_blacklist WHERE username=?", auth: "admin" },
-  "bl.urgent_list": { sql: "SELECT * FROM urgent_blacklist ORDER BY created_at DESC LIMIT 500", auth: "user" },
+  "bl.urgent_list": { sql: "SELECT * FROM urgent_blacklist ORDER BY created_at DESC LIMIT 500", auth: "admin" },
   "bl.add": { sql: "INSERT OR REPLACE INTO blacklist (username, reason, time, type, until, created_at) VALUES (?,?,?,?,?,?)", auth: "admin" },
   "bl.remove": { sql: "DELETE FROM blacklist WHERE username=?", auth: "admin" },
-  "bl.list": { sql: "SELECT * FROM blacklist ORDER BY created_at DESC LIMIT 500", auth: "user" },
+  "bl.list": { sql: "SELECT * FROM blacklist ORDER BY created_at DESC LIMIT 500", auth: "admin" },
   "community.list": { sql: "SELECT * FROM community_statuses ORDER BY created_at DESC LIMIT 200", auth: "user" },
   "community.list_rowid": { sql: "SELECT rowid AS rid, * FROM community_statuses ORDER BY created_at DESC LIMIT 200", auth: "user" },
   "community.post": { sql: "INSERT INTO community_statuses (username, content, created_at) VALUES (?,?,?)", auth: "user", owner: 0 },
@@ -716,7 +826,9 @@ export default async function (req) {
   "users.create_account": { auth: "user", owner: 0, run: async function (p, sess) {
     var id = String(p[0] || "");
     var now = new Date().toISOString();
-    var pw = (sess.role === "admin") ? String(p[1] || "") : "";
+    var rawPw = String(p[1] || "");
+    var pw = "";
+    if (rawPw && rawPw.indexOf("pbkdf2p$") !== 0) pw = await hashPasswordCloud(rawPw, { pepper: PASSWORD_PEPPER });
     var pts = (sess.role === "admin") ? (parseInt(p[2], 10) || 0) : 0;
     var signIns = (sess.role === "admin") ? String(p[3] || "[]") : "[]";
     var lastIn = (sess.role === "admin") ? String(p[4] || "") : "";
@@ -862,22 +974,22 @@ export default async function (req) {
         if (!r.ok) return { ok: false, error: "更新失败" };
         return { ok: true };
       } },
-      "reg.verify_password": { auth: "public", run: async function (p) {
+      "reg.verify_password": { auth: "admin", run: async function (p) {
         var username = String(p[0] || "");
-        var hash = String(p[1] || "");
+        var plain = String(p[1] || "");
         var q = await execTurso("SELECT password_hash, full_name FROM registrations WHERE username=? AND review_status='approved' LIMIT 1", [username]);
         var inner = q.data?.results?.[0]?.response?.result || q.data?.results?.[0]?.response?.results || q.data?.results?.[0];
         var rows = (inner && inner.rows) ? inner.rows : [];
         if (!rows.length) return { ok: true, valid: false, reason: "not_found" };
         var stored = String(rows[0][0] && typeof rows[0][0] === "object" ? rows[0][0].value : rows[0][0]);
         var fullName = String(rows[0][1] && typeof rows[0][1] === "object" ? rows[0][1].value : rows[0][1] || "");
-        if (stored === hash) return { ok: true, valid: true, fullName: fullName };
-        if (stored.indexOf("sha256$") !== 0 && stored === String(p[2] || "")) {
-          // 历史明文数据：验证通过后就地升级为哈希
-          try { await execTurso("UPDATE registrations SET password_hash=? WHERE username=? AND review_status='approved'", [hash, username]); } catch (e) {}
-          return { ok: true, valid: true, fullName: fullName };
+        var vr = await verifyPasswordCloud(plain, stored, { kind: "user", username: username, pepper: PASSWORD_PEPPER });
+        if (vr.ok && vr.needsUpgrade) {
+          try {
+            await execTurso("UPDATE registrations SET password_hash=? WHERE username=? AND review_status='approved'", [await hashPasswordCloud(plain, { pepper: PASSWORD_PEPPER }), username]);
+          } catch (e) {}
         }
-        return { ok: true, valid: false, reason: "wrong_password" };
+        return vr.ok ? { ok: true, valid: true, fullName: fullName } : { ok: true, valid: false, reason: "wrong_password" };
       } },
       "tickets.grant": { auth: "user", run: async function (p, sess) {
         var isAdmin = sess.role === "admin";
@@ -990,6 +1102,79 @@ export default async function (req) {
           await execTurso("DELETE FROM oauth_tokens WHERE username=?", [uid]);
         }
       } catch (e) {}
+    }
+
+    // ========== 访问控制：黑名单 / 白名单 / 维护 / 地区（全部服务端裁决） ==========
+    async function getBlacklistInfo(username) {
+      const cfg = accessConfig();
+      const u = String(username || "");
+      if (!u) return null;
+      if (cfg.staticBlacklist.indexOf(u) > -1) return { reason: "", until: "" };
+      let row = null;
+      try { row = await dbOne("SELECT reason, until FROM blacklist WHERE username=? LIMIT 1", [u]); } catch (e) { row = null; }
+      if (!row) return null;
+      const until = String(row[1] || "");
+      if (until && until !== "permanent") {
+        const t = new Date(until).getTime();
+        if (isFinite(t) && t <= Date.now()) return null; // 已到期自动解除
+      }
+      return { reason: String(row[0] || ""), until: until };
+    }
+    async function isWhitelistedUser(username) {
+      const cfg = accessConfig();
+      const u = String(username || "");
+      if (!cfg.whitelistEnabled) return true;
+      if (cfg.staticWhitelist.indexOf(u) > -1) return true;
+      let row = null;
+      try { row = await dbOne("SELECT username FROM whitelist WHERE username=? LIMIT 1", [u]); } catch (e) { row = null; }
+      return !!row;
+    }
+    function isRegionRestricted(country) {
+      const cfg = accessConfig();
+      const cc = String(country || "").toUpperCase();
+      return !!cc && cfg.regionRestrictedCountries.indexOf(cc) > -1;
+    }
+    async function evaluateAccess(username, role, country, opts) {
+      const o = opts || {};
+      if (role === "admin") return null; // 管理员不受维护/地区/名单限制
+      const cfg = accessConfig();
+      if (cfg.maintenance && !o.skipMaintenance) {
+        return { status: 503, code: "MAINTENANCE", error: "网站正在维护中，请稍后访问" };
+      }
+      const cc = String(country || "").toUpperCase();
+      if (cc && cfg.hardBlockedCountries.indexOf(cc) > -1) {
+        return { status: 403, code: "GEO_BLOCKED", error: "我们暂不向您所在的国家或地区提供服务" };
+      }
+      const bl = await getBlacklistInfo(username);
+      if (bl) {
+        return { status: 403, code: "ACCOUNT_BLACKLISTED", error: "该账户已被列入黑名单，禁止登录。如有疑问请联系管理员。", reason: bl.reason, until: bl.until };
+      }
+      if (!(await isWhitelistedUser(username))) {
+        return { status: 403, code: "ACCOUNT_NOT_WHITELISTED", error: "当前为白名单模式，您的账户未在白名单中，暂时无法登录。" };
+      }
+      return null;
+    }
+    async function createSessionRecord(username, role, ip, ua) {
+      const token = "sess_" + (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "") : Date.now().toString(36) + Math.random().toString(36).slice(2, 18));
+      const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+      const nowIso = new Date().toISOString();
+      await execTurso("INSERT OR REPLACE INTO sessions (token, username, role, created_at, expires_at, ip, ua) VALUES (?,?,?,?,?,?,?)",
+        [token, String(username), String(role || "user"), nowIso, expiresAt, ip || "", ua || ""]);
+      let actionIssued = null;
+      try {
+        actionIssued = await issueActionToken({ username: String(username), role: String(role || "user"), sessionToken: token });
+      } catch (e) {}
+      return { token: token, expiresAt: expiresAt, actionIssued: actionIssued };
+    }
+    async function issueRegionContinueToken(username) {
+      const rt = "regack_" + (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "") : Date.now().toString(36) + Math.random().toString(36).slice(2, 18));
+      const now = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+      await execTurso(
+        "INSERT OR REPLACE INTO oauth_tokens (token, username, oauth_id, provider, created_at, expires_at) VALUES (?,?,?,?,?,?)",
+        [rt, String(username), "", "region_ack", now, expiresAt]
+      );
+      return rt;
     }
 
     // 凭证审核通过后发放该凭证的抽奖积分：以 voucher_review_<凭证ID> 作为幂等单号，重复审核不会重复入账
@@ -1240,32 +1425,43 @@ export default async function (req) {
       }
     }
 
-    // ========== 登录（发会话 token，密码哈希校验） ==========
+    // ========== 登录（服务端口令校验 + HttpOnly 会话 Cookie） ==========
     if (path === "/login" && req.method === "POST") {
       const body = await bodyJson();
-      const { username, password, passwordHash, role } = body;
+      const username = body && body.username;
+      const roleInput = body && body.role;
+      const plainPassword = body && typeof body.password === "string" ? body.password : "";
+      const legacyPasswordHash = body && typeof body.passwordHash === "string" ? body.passwordHash : "";
       if (!username || typeof username !== "string" || username.length > 50) {
         return jsonResponse({ error: "缺少合法 username" }, 400);
       }
-      const isAdmin = String(role || "") === "admin";
-      const nowIso = new Date().toISOString();
+      const isAdmin = String(roleInput || "") === "admin";
       const { ip, ua } = getClientInfo();
       const loginKey = String(ip || "unknown") + "|" + String(username).toLowerCase();
+      const maxFails = isAdmin ? 5 : 8;
+      const cookieMode = String(req.headers.get("x-session-mode") || "").toLowerCase() === "cookie";
+      const cfg = accessConfig();
+      const country = isAdmin ? "" : await resolveCountryCode(req).catch(function () { return "UNKNOWN"; });
 
-      // 登录失败限流：同一 IP+账号 15 分钟内最多失败 8 次，防暴力枚举
-      if (loginBlocked(loginKey)) {
+      if (!isAdmin) {
+        if (cfg.maintenance) {
+          return jsonResponse({ error: "网站正在维护中，请稍后访问", code: "MAINTENANCE" }, 503);
+        }
+        if (country && cfg.hardBlockedCountries.indexOf(String(country).toUpperCase()) > -1) {
+          return jsonResponse({ error: "我们暂不向您所在的国家或地区提供服务", code: "GEO_BLOCKED", country: country }, 403);
+        }
+      }
+
+      // 登录失败限流（服务端内存 + 数据库跨实例）：只统计失败，成功即清零
+      if (loginBlocked(loginKey, maxFails)) {
         logAudit("LOGIN_RATE_LIMIT", username, "sessions", "", "登录失败次数过多被临时锁定", "/login", "", "blocked");
-        return jsonResponse({ error: "登录失败次数过多，请 15 分钟后再试" }, 429);
+        return jsonResponse({ error: "登录失败次数过多，请 15 分钟后再试", locked: true, retryAfter: 900, code: "LOGIN_LOCKED" }, 429);
       }
-      // 跨实例兜底（进程内计数冷启动会归零）改为「只读检查 + 只统计失败」：
-      // 旧实现在验密【之前】就自增，任何人知道用户名即可把账号锁 15 分钟（锁号 DoS）。
-      // 现在计数只在登录失败时累加，成功即清零；未登录成功前无法抬高计数。
-      if (await guardRatePeek("loginfail:" + loginKey, 8, 900)) {
+      if (await guardRatePeek("loginfail:" + loginKey, maxFails, 900)) {
         logAudit("LOGIN_LOCKED_DB", username, "sessions", "", "账号维度跨实例失败限流", "/login", "", "blocked");
-        return jsonResponse({ error: "该账号尝试过于频繁，请稍后再试" }, 429);
+        return jsonResponse({ error: "登录失败次数过多，请 15 分钟后再试", locked: true, retryAfter: 900, code: "LOGIN_LOCKED" }, 429);
       }
 
-      // 人机验证（普通用户登录校验；管理员使用独立登录页，不做人机验证）
       if (!isAdmin) {
         const tsr = await verifyTurnstile(body.turnstileToken, ip);
         if (!tsr.ok) {
@@ -1274,30 +1470,33 @@ export default async function (req) {
         }
       }
 
+      if (!plainPassword && !legacyPasswordHash) {
+        return jsonResponse({ error: "请输入密码" }, 400);
+      }
+
       let valid = false;
+      let needsUpgrade = false;
       let dbUser = null;
       if (isAdmin) {
-        // admin：前端 SHA-256(盐+密码) 后比对
-        if (!passwordHash) return jsonResponse({ error: "缺少 passwordHash" }, 400);
         const q = await execTurso("SELECT id, password_hash FROM users WHERE id='admin' AND is_admin=1", []);
         const rows = q.data?.results?.[0]?.response?.result?.rows || q.data?.results?.[0]?.response?.results?.rows || [];
         if (rows.length > 0) {
           const stored = String(rows[0][1]?.value ?? rows[0][1] ?? "");
-          if (stored.startsWith("pbkdf2$")) {
-            const vr = await verifyPasswordHash(String(passwordHash), stored, {});
-            valid = vr.ok;
-          } else {
-            // 历史值：常数时间比较，避免计时侧信道
-            valid = timingSafeEqual(stored, String(passwordHash));
+          if (plainPassword) {
+            const vr = await verifyPasswordCloud(plainPassword, stored, { kind: "admin", pepper: PASSWORD_PEPPER });
+            valid = vr.ok; needsUpgrade = vr.needsUpgrade;
+          } else if (legacyPasswordHash) {
+            // 兼容旧缓存页面：旧前端发送 64 位摘要，仍按旧逻辑校验但不回写升级
+            if (stored.indexOf("pbkdf2$") === 0) {
+              const vr = await verifyPasswordHash(legacyPasswordHash, stored, {});
+              valid = vr.ok;
+            } else {
+              valid = timingSafeEqual(stored, legacyPasswordHash);
+            }
           }
         }
         dbUser = { username: "admin", role: "admin" };
       } else {
-        // 注册用户：密码哈希为唯一验证方式（不再兼容明文）
-        if (!passwordHash || String(passwordHash).indexOf("sha256$") !== 0) {
-          return jsonResponse({ error: "请使用安全密码登录" }, 400);
-        }
-        // 先用 username 查，找不到再用 email（oauth_id）查
         let q = await execTurso("SELECT username, password_hash FROM registrations WHERE username=? AND review_status='approved' LIMIT 1", [username]);
         let rows = q.data?.results?.[0]?.response?.result?.rows || q.data?.results?.[0]?.response?.results?.rows || [];
         if (rows.length === 0 && username.indexOf("@") > 0) {
@@ -1307,48 +1506,70 @@ export default async function (req) {
         if (rows.length > 0) {
           const stored = String(rows[0][1]?.value ?? rows[0][1] ?? "");
           const realName = String(rows[0][0]?.value || username);
-          if (stored.startsWith("pbkdf2$")) {
-            const vr = await verifyPasswordHash(String(passwordHash), stored, { iterations: 120000 });
-            valid = vr.ok;
-            if (vr.ok && vr.needsRehash) {
-              try {
-                const up = await pbkdf2Hash(String(passwordHash), { pepper: PASSWORD_PEPPER, iterations: 120000 });
-                await execTurso("UPDATE registrations SET password_hash=? WHERE username=?", [up, realName]);
-                await execTurso("UPDATE users SET password_hash=? WHERE id=?", [up, realName]);
-                logAudit("PASSWORD_REHASH", realName, "users", realName, "登录时透明升级口令哈希", "/login", "", "ok");
-              } catch (e) {}
+          if (plainPassword) {
+            const vr = await verifyPasswordCloud(plainPassword, stored, { kind: "user", username: realName, pepper: PASSWORD_PEPPER });
+            valid = vr.ok; needsUpgrade = vr.needsUpgrade;
+          } else if (legacyPasswordHash.indexOf("sha256$") === 0) {
+            if (stored.indexOf("pbkdf2$") === 0) {
+              const vr = await verifyPasswordHash(legacyPasswordHash, stored, { iterations: 120000 });
+              valid = vr.ok;
+            } else {
+              valid = timingSafeEqual(stored, legacyPasswordHash);
             }
-          } else if (timingSafeEqual(stored, String(passwordHash))) {
-            // 旧 sha256$ 值：校验通过后立即升级为 PBKDF2（用户无感）
-            valid = true;
-            try {
-              const up = await pbkdf2Hash(String(passwordHash), { pepper: PASSWORD_PEPPER, iterations: 120000 });
-              await execTurso("UPDATE registrations SET password_hash=? WHERE username=?", [up, realName]);
-              await execTurso("UPDATE users SET password_hash=? WHERE id=?", [up, realName]);
-              logAudit("PASSWORD_UPGRADED", realName, "users", realName, "旧 SHA-256 口令升级为 PBKDF2", "/login", "", "ok");
-            } catch (e) {}
           }
           dbUser = { username: realName, role: "user" };
         }
       }
 
       if (!valid) {
-        noteLoginFail(loginKey);
-        // 跨实例失败计数：只统计失败，成功不计数，避免「知道用户名就能锁号」
-        try { await guardRate("loginfail:" + loginKey, 8, 900); } catch (e) {}
+        const fails = noteLoginFail(loginKey);
+        try { await guardRate("loginfail:" + loginKey, maxFails, 900); } catch (e) {}
         logAudit("LOGIN_FAILED", username, "sessions", "", "登录失败（密码错误或用户不存在）", "/login", "", "fail");
-        return jsonResponse({ error: "用户名或密码错误" }, 401);
+        const remaining = Math.max(0, maxFails - fails);
+        const lockedNow = remaining <= 0;
+        return jsonResponse({
+          error: lockedNow ? "登录失败次数过多，请 15 分钟后再试" : ("用户名或密码错误，还可尝试 " + remaining + " 次"),
+          locked: lockedNow, retryAfter: lockedNow ? 900 : 0, remaining: remaining
+        }, lockedNow ? 429 : 401);
       }
       clearLoginFail(loginKey);
       try { await execTurso("DELETE FROM rate_limits WHERE key=?", ["loginfail:" + loginKey]); } catch (e) {}
 
-      // 生成会话（7 天有效）
-      const token = "sess_" + (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "") : Date.now().toString(36) + Math.random().toString(36).slice(2, 18));
-      const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
-      await execTurso("INSERT OR REPLACE INTO sessions (token, username, role, created_at, expires_at, ip, ua) VALUES (?,?,?,?,?,?,?)",
-        [token, dbUser.username, dbUser.role, nowIso, expiresAt, ip, ua]);
+      // 口令透明升级为新格式（明文 PBKDF2）
+      if (needsUpgrade && plainPassword) {
+        try {
+          const up = await hashPasswordCloud(plainPassword, { pepper: PASSWORD_PEPPER });
+          if (isAdmin) {
+            await execTurso("UPDATE users SET password_hash=?, updated_at=? WHERE id='admin'", [up, new Date().toISOString()]);
+          } else {
+            await execTurso("UPDATE registrations SET password_hash=? WHERE username=?", [up, dbUser.username]);
+            await execTurso("UPDATE users SET password_hash=? WHERE id=?", [up, dbUser.username]);
+          }
+          logAudit("PASSWORD_UPGRADED", dbUser.username, "users", dbUser.username, "登录时透明升级口令哈希为服务端 PBKDF2", "/login", "", "ok");
+        } catch (e) {}
+      }
 
-      // 检查是否有绑定邮箱（老用户可能没有）
+      // 访问控制（黑名单 / 白名单 / 维护 / 地区硬拦截，全部后端裁决）
+      const deny = await evaluateAccess(dbUser.username, dbUser.role, country, {});
+      if (deny) {
+        logAudit("LOGIN_DENIED", dbUser.username, "users", dbUser.username, deny.code + " " + (deny.error || ""), "/login", "", "blocked");
+        return jsonResponse({ error: deny.error, code: deny.code, reason: deny.reason || "" }, deny.status);
+      }
+
+      // 地区限制：不直接建会话，签发短时“已知晓”凭证；前端展示提示页后由后端换会话
+      if (!isAdmin && isRegionRestricted(country) && !(body && body.regionAcknowledged === true)) {
+        let regionToken = "";
+        try { regionToken = await issueRegionContinueToken(dbUser.username); } catch (e) {}
+        if (!regionToken) return jsonResponse({ error: "登录失败，请稍后重试" }, 500);
+        logAudit("LOGIN_REGION_NOTICE", dbUser.username, "users", dbUser.username, "地区提示待确认 " + String(country), "/login", "", "ok");
+        return jsonResponse({
+          error: "根据服务规则，我们目前暂不向您所在地区提供服务；如仍要继续登录，请在提示页确认。",
+          code: "REGION_RESTRICTED", regionRestricted: true, country: country, regionToken: regionToken
+        }, 403);
+      }
+
+      const session = await createSessionRecord(dbUser.username, dbUser.role, ip, ua);
+
       let emailOk = true;
       if (!isAdmin) {
         const eq = await execTurso("SELECT email FROM users WHERE id=? AND email IS NOT NULL AND email != '' LIMIT 1", [dbUser.username]);
@@ -1356,44 +1577,163 @@ export default async function (req) {
         if (erows.length === 0) emailOk = false;
       }
 
-      // 登录成功同时签发 60 秒动作令牌，后续业务请求不再直接携带长期会话
-      let actionIssued = null;
-      try {
-        actionIssued = await issueActionToken({ username: dbUser.username, role: dbUser.role, sessionToken: token });
-      } catch (e) {}
-
-      // 中国大陆 IP 登录成功 → 返回地区提示标记，由前端跳转提示页（仍可选择继续登录）
-      let loginCountry = "";
-      if (!isAdmin) {
-        try { loginCountry = await resolveCountryCode(req); } catch (e) {}
-      }
-      const regionRestricted = !isAdmin && String(loginCountry).toUpperCase() === "CN";
-
-      logAudit("LOGIN_SUCCESS", dbUser.username, "sessions", token, "登录成功（" + dbUser.role + "）" + (emailOk ? "" : " [需绑定邮箱]") + (regionRestricted ? " [CN]" : ""), "/login", "", "ok");
-      return jsonResponse({
-        ok: true, token, username: dbUser.username, role: dbUser.role, expiresAt,
+      const actionIssued = session.actionIssued;
+      const respHeaders = cookieMode ? { "Set-Cookie": sessionCookieHeader(dbUser.role, session.token, 7 * 24 * 3600) } : {};
+      logAudit("LOGIN_SUCCESS", dbUser.username, "sessions", cookieMode ? "[cookie]" : session.token, "登录成功（" + dbUser.role + "）" + (emailOk ? "" : " [需绑定邮箱]") + (isRegionRestricted(country) ? " [" + country + "]" : ""), "/login", "", "ok");
+      const respBody = {
+        ok: true, username: dbUser.username, role: dbUser.role,
         emailBindingRequired: !emailOk,
-        regionRestricted: regionRestricted,
-        country: loginCountry || "",
+        regionRestricted: false,
+        country: country || "",
+        cookieMode: cookieMode,
         actionToken: actionIssued ? actionIssued.token : "",
         actionExpiresAt: actionIssued ? actionIssued.expiresAt : "",
         actionExpiresIn: actionIssued ? actionIssued.expiresIn : 0,
         userHash: actionIssued ? actionIssued.userHash : ""
-      });
+      };
+      if (!cookieMode) { respBody.token = session.token; respBody.expiresAt = session.expiresAt; }
+      return jsonResponse(respBody, 200, respHeaders);
     }
 
-    // ========== 用长期会话换取 60 秒动作令牌（自动续期用） ==========
+    // ========== 地区提示确认后继续登录（一次性凭证 → 会话 Cookie） ==========
+    if (path === "/login/region-continue" && req.method === "POST") {
+      const body = await bodyJson();
+      const rt = String((body && body.regionToken) || "");
+      if (!rt || !/^regack_[a-f0-9]+$/.test(rt)) return jsonResponse({ error: "缺少有效的地区确认凭证", code: "REGION_TOKEN_INVALID" }, 400);
+      const row = await dbOne("SELECT username, expires_at FROM oauth_tokens WHERE token=? AND provider='region_ack' LIMIT 1", [rt]);
+      if (!row) return jsonResponse({ error: "地区确认凭证无效或已过期，请重新登录", code: "REGION_TOKEN_INVALID" }, 401);
+      const expMs = new Date(String(row[1] || "")).getTime();
+      await execTurso("DELETE FROM oauth_tokens WHERE token=? AND provider='region_ack'", [rt]);
+      if (!expMs || isNaN(expMs) || expMs < Date.now()) return jsonResponse({ error: "地区确认凭证已过期，请重新登录", code: "REGION_TOKEN_EXPIRED" }, 401);
+      const uname = String(row[0] || "");
+      const urow = await dbOne("SELECT username, review_status FROM registrations WHERE username=? AND review_status='approved' LIMIT 1", [uname]);
+      if (!urow) return jsonResponse({ error: "账户不存在或未通过审核", code: "ACCOUNT_INVALID" }, 403);
+      const cfg2 = accessConfig();
+      const country2 = await resolveCountryCode(req).catch(function () { return "UNKNOWN"; });
+      if (cfg2.maintenance) return jsonResponse({ error: "网站正在维护中，请稍后访问", code: "MAINTENANCE" }, 503);
+      if (country2 && cfg2.hardBlockedCountries.indexOf(String(country2).toUpperCase()) > -1) return jsonResponse({ error: "我们暂不向您所在的国家或地区提供服务", code: "GEO_BLOCKED" }, 403);
+      const deny2 = await evaluateAccess(uname, "user", country2, {});
+      if (deny2) return jsonResponse({ error: deny2.error, code: deny2.code }, deny2.status);
+      const { ip: ip2, ua: ua2 } = getClientInfo();
+      const session2 = await createSessionRecord(uname, "user", ip2, ua2);
+      const eq2 = await execTurso("SELECT email FROM users WHERE id=? AND email IS NOT NULL AND email != '' LIMIT 1", [uname]);
+      const erows2 = eq2.data?.results?.[0]?.response?.result?.rows || eq2.data?.results?.[0]?.response?.results?.rows || [];
+      const emailOk2 = erows2.length > 0;
+      logAudit("LOGIN_SUCCESS", uname, "sessions", "[cookie/region]", "地区提示确认后登录成功", "/login/region-continue", "", "ok");
+      return jsonResponse({
+        ok: true, username: uname, role: "user", emailBindingRequired: !emailOk2, regionRestricted: false, country: country2 || "",
+        actionToken: session2.actionIssued ? session2.actionIssued.token : "",
+        actionExpiresAt: session2.actionIssued ? session2.actionIssued.expiresAt : "",
+        actionExpiresIn: session2.actionIssued ? session2.actionIssued.expiresIn : 0,
+        userHash: session2.actionIssued ? session2.actionIssued.userHash : ""
+      }, 200, { "Set-Cookie": sessionCookieHeader("user", session2.token, 7 * 24 * 3600) });
+    }
+
+    // ========== 退出登录（清除服务端会话与 HttpOnly Cookie） ==========
+    if (path === "/logout" && req.method === "POST") {
+      const ct = String(req.headers.get("content-type") || "");
+      if (ct.indexOf("application/json") === -1) return jsonResponse({ error: "请求格式错误" }, 415);
+      const kindHeader = String(req.headers.get("x-session-kind") || "").toLowerCase();
+      let logoutSess = null;
+      try { logoutSess = await requireSessionHeader(); } catch (e) { logoutSess = null; }
+      if (logoutSess && logoutSess.token) {
+        try { await execTurso("DELETE FROM sessions WHERE token=?", [logoutSess.token]); } catch (e) {}
+        try { await execTurso("DELETE FROM oauth_tokens WHERE token=?", [logoutSess.token]); } catch (e) {}
+      }
+      const cookies = requestCookies();
+      const extra = {};
+      if (kindHeader === "admin" || cookies["__Host-jit_admin_sid"] || cookies["jit_admin_sid"]) extra["Set-Cookie"] = clearSessionCookieHeader("admin");
+      else extra["Set-Cookie"] = clearSessionCookieHeader("user");
+      return jsonResponse({ ok: true }, 200, extra);
+    }
+
+    // ========== OAuth / 邮箱魔法链接 token 一次性兑换为 HttpOnly 会话 ==========
+    if (path === "/oauth/exchange" && req.method === "POST") {
+      const body = await bodyJson();
+      const ot = String((body && body.token) || "").trim();
+      if (!ot) return jsonResponse({ error: "缺少登录凭证" }, 400);
+      const row = await dbOne("SELECT username, expires_at FROM oauth_tokens WHERE token=? LIMIT 1", [ot]);
+      if (!row) return jsonResponse({ error: "登录凭证无效或已使用，请重新登录" }, 401);
+      await execTurso("DELETE FROM oauth_tokens WHERE token=?", [ot]);
+      const expRaw = String(row[1] || "");
+      let expMs = /^\d+$/.test(expRaw) ? Number(expRaw) : new Date(expRaw).getTime();
+      if (isFinite(expMs) && expMs > 0 && expMs <= Date.now()) {
+        return jsonResponse({ error: "登录凭证已过期，请重新登录" }, 401);
+      }
+      const uname = String(row[0] || "");
+      const urow = await dbOne("SELECT username, review_status FROM registrations WHERE username=? AND review_status='approved' LIMIT 1", [uname]);
+      if (!urow) return jsonResponse({ error: "账户不存在或未通过审核" }, 403);
+      const ocfg = accessConfig();
+      const ocountry = await resolveCountryCode(req).catch(function () { return "UNKNOWN"; });
+      const odeny = await evaluateAccess(uname, "user", ocountry, {});
+      if (odeny) return jsonResponse({ error: odeny.error, code: odeny.code }, odeny.status);
+      if (isRegionRestricted(ocountry) && !(body && body.regionAcknowledged === true)) {
+        let ort = "";
+        try { ort = await issueRegionContinueToken(uname); } catch (e) {}
+        if (!ort) return jsonResponse({ error: "登录失败，请稍后重试" }, 500);
+        return jsonResponse({
+          ok: false, code: "REGION_RESTRICTED", regionRestricted: true, country: ocountry, regionToken: ort,
+          error: "根据服务规则，我们目前暂不向您所在地区提供服务；如仍要继续登录，请在提示页确认。"
+        }, 403);
+      }
+      const ocookies = getClientInfo();
+      const osess = await createSessionRecord(uname, "user", ocookies.ip, ocookies.ua);
+      const oeq = await execTurso("SELECT email FROM users WHERE id=? AND email IS NOT NULL AND email != '' LIMIT 1", [uname]);
+      const oerows = oeq.data?.results?.[0]?.response?.result?.rows || oeq.data?.results?.[0]?.response?.results?.rows || [];
+      logAudit("OAUTH_EXCHANGE", uname, "sessions", "[cookie]", "OAuth/邮箱凭证兑换会话成功", "/oauth/exchange", "", "ok");
+      return jsonResponse({
+        ok: true, username: uname, role: "user", emailBindingRequired: oerows.length === 0, regionRestricted: false, country: ocountry || "",
+        actionToken: osess.actionIssued ? osess.actionIssued.token : "",
+        actionExpiresAt: osess.actionIssued ? osess.actionIssued.expiresAt : "",
+        actionExpiresIn: osess.actionIssued ? osess.actionIssued.expiresIn : 0,
+        userHash: osess.actionIssued ? osess.actionIssued.userHash : ""
+      }, 200, { "Set-Cookie": sessionCookieHeader("user", osess.token, 7 * 24 * 3600) });
+    }
+
+    // ========== 管理员重置密码（仅管理员会话；前端不再持有任何哈希盐） ==========
+    if (path === "/admin/reset-password" && req.method === "POST") {
+      const badRp = verifyActionName("api:admin/reset-password");
+      if (badRp) return jsonResponse({ error: badRp.error, code: badRp.code }, 401);
+      const rpSess = await requireSession();
+      if (rpSess.error) return jsonResponse({ error: "未登录或会话已失效，请重新登录" }, 401);
+      if (rpSess.role !== "admin") return jsonResponse({ error: "无权操作" }, 403);
+      const body = await bodyJson();
+      const newPassword = String((body && body.newPassword) || "");
+      if (newPassword.length < 8 || newPassword.length > 128) {
+        return jsonResponse({ error: "新密码长度需为 8-128 位" }, 400);
+      }
+      try {
+        const newHash = await hashPasswordCloud(newPassword, { pepper: PASSWORD_PEPPER });
+        await execTurso("UPDATE users SET password_hash=?, updated_at=? WHERE id='admin' AND is_admin=1", [newHash, new Date().toISOString()]);
+        await revokeUserSessions("admin", rpSess);
+        logAudit("ADMIN_PASSWORD_RESET", "admin", "users", "admin", "管理员重置自身密码", "/admin/reset-password", "", "ok");
+        return jsonResponse({ ok: true, message: "管理员密码已更新" });
+      } catch (e) {
+        return jsonResponse({ error: "密码更新失败，请稍后重试" }, 500);
+      }
+    }
+
+    // ========== 用长期会话（Cookie / 兼容请求头）换取 60 秒动作令牌（自动续期用） ==========
     if (path === "/auth/action-token" && req.method === "POST") {
       const s = await requireSessionHeader();
-      if (s.error) return jsonResponse({ error: s.error, code: "SESSION_INVALID" }, 401);
+      if (s.error) return jsonResponse({ error: s.error, code: s.code || "SESSION_INVALID" }, 401);
+      const country = s.role === "admin" ? "" : await resolveCountryCode(req).catch(function () { return "UNKNOWN"; });
+      const deny = await evaluateAccess(s.username, s.role, country, {});
+      if (deny) {
+        logAudit("ACTION_TOKEN_DENIED", s.username, "users", s.username, deny.code + " " + (deny.error || ""), "/auth/action-token", "", "blocked");
+        return jsonResponse({ error: deny.error, code: deny.code }, deny.status);
+      }
       const issued = await issueActionToken({ username: s.username, role: s.role, sessionToken: s.token });
       return jsonResponse({ ok: true, token: issued.token, userHash: issued.userHash, expiresIn: issued.expiresIn, expiresAt: issued.expiresAt });
     }
 
-    // ========== 会话校验（供游戏引擎/社区代理调用） ==========
+    // ========== 会话校验（供前端启动确认 / 游戏引擎 / 社区代理调用） ==========
     if (path === "/session/validate" && req.method === "GET") {
       const sess = await requireSessionHeader();
       if (sess.error) return jsonResponse({ error: sess.error }, 401);
+      const country = sess.role === "admin" ? "" : await resolveCountryCode(req).catch(function () { return "UNKNOWN"; });
+      const deny = await evaluateAccess(sess.username, sess.role, country, { skipMaintenance: true });
+      if (deny) return jsonResponse({ error: deny.error, code: deny.code }, deny.status);
       return jsonResponse({ ok: true, username: sess.username, role: sess.role });
     }
 
@@ -1422,10 +1762,19 @@ export default async function (req) {
       return jsonResponse({ hasEmail: erows.length > 0 });
     }
 
-    // ========== 会话校验（写资金操作强制） ==========
+    // ========== 会话校验：HttpOnly Cookie 优先，兼容旧请求头令牌 ==========
     // 长期会话校验：只用于内部 /session/validate、/auth/action-token 与 GET 兼容接口
     async function requireSessionHeader() {
-      const token = (req.headers.get("x-session-token") || "").trim();
+      const kindHeader = String(req.headers.get("x-session-kind") || "").toLowerCase();
+      const headerToken = (req.headers.get("x-session-token") || "").trim();
+      let token = headerToken;
+      let fromCookie = false;
+      if (!token) {
+        const cookies = requestCookies();
+        if (kindHeader === "admin") token = cookies["__Host-jit_admin_sid"] || cookies["jit_admin_sid"] || "";
+        else token = cookies["__Host-jit_sid"] || cookies["jit_sid"] || "";
+        fromCookie = !!token;
+      }
       if (!token) return { error: "缺少登录会话，请先登录", code: "SESSION_INVALID" };
       // 1) 标准会话
       const q = await execTurso("SELECT username, role, expires_at FROM sessions WHERE token=?", [token]);
@@ -1435,16 +1784,21 @@ export default async function (req) {
         const role = rows[0][1]?.value ?? rows[0][1];
         const exp = rows[0][2]?.value ?? rows[0][2];
         if (exp && new Date(exp).getTime() < Date.now()) return { error: "会话已过期，请重新登录", code: "SESSION_INVALID" };
-        return { username: String(username), role: String(role || "user"), token };
+        if (kindHeader === "admin" && String(role || "user") !== "admin") {
+          return { error: "需要管理员会话", code: "SESSION_INVALID" };
+        }
+        return { username: String(username), role: String(role || "user"), token, fromCookie: fromCookie };
       }
-      // 2) 兼容 OAuth token（oauth_tokens 未过期视为有效会话）
+      if (fromCookie) return { error: "会话无效，请重新登录", code: "SESSION_INVALID" };
+      // 2) 兼容 OAuth token（仅旧请求头令牌；Cookie 必须是 sessions 表中的正式会话）
       const q2 = await execTurso("SELECT username, expires_at FROM oauth_tokens WHERE token=? LIMIT 1", [token]);
       const rows2 = q2.data?.results?.[0]?.response?.result?.rows || q2.data?.results?.[0]?.response?.results?.rows || [];
       if (rows2.length > 0) {
         const username = rows2[0][0]?.value ?? rows2[0][0];
         const expMs = Number(rows2[0][1]?.value ?? rows2[0][1] ?? 0);
         if (expMs > 0 && Date.now() >= expMs) return { error: "OAuth 会话已过期，请重新登录", code: "SESSION_INVALID" };
-        return { username: String(username), role: "user", token };
+        if (kindHeader === "admin") return { error: "需要管理员会话", code: "SESSION_INVALID" };
+        return { username: String(username), role: "user", token, fromCookie: false };
       }
       return { error: "会话无效，请重新登录", code: "SESSION_INVALID" };
     }
@@ -2579,20 +2933,26 @@ export default async function (req) {
     }
 
     // ========== 账号设置：信息 / 换绑邮箱人工审核 / 注销 ==========
-    async function verifyAccountPassword(username, passwordHash) {
-      if (!passwordHash || String(passwordHash).indexOf("sha256$") !== 0) return { ok: false, error: "请重新输入密码验证" };
-      let row = await dbOne("SELECT password_hash FROM registrations WHERE username=? AND review_status='approved' LIMIT 1", [username]);
-      if (!row) row = await dbOne("SELECT password_hash FROM users WHERE id=? LIMIT 1", [username]);
-      const stored = row && row[0] ? String(row[0]) : "";
-      if (!stored) return { ok: false, error: "账户不存在" };
-      let valid = false;
-      if (stored.startsWith("pbkdf2$")) {
-        const vr = await verifyPasswordHash(String(passwordHash), stored, { iterations: 120000 });
-        valid = vr.ok;
-      } else {
-        valid = timingSafeEqual(stored, String(passwordHash));
+    async function verifyAccountPassword(username, plainPassword) {
+      const plain = String(plainPassword || "");
+      if (!plain) return { ok: false, error: "请重新输入密码验证" };
+      const regRow = await dbOne("SELECT password_hash FROM registrations WHERE username=? AND review_status='approved' LIMIT 1", [username]);
+      let stored = regRow && regRow[0] ? String(regRow[0]) : "";
+      if (!stored) {
+        const urow = await dbOne("SELECT password_hash FROM users WHERE id=? LIMIT 1", [username]);
+        stored = urow && urow[0] ? String(urow[0]) : "";
       }
-      return valid ? { ok: true } : { ok: false, error: "密码不正确" };
+      if (!stored) return { ok: false, error: "账户不存在" };
+      const vr = await verifyPasswordCloud(plain, stored, { kind: "user", username: username, pepper: PASSWORD_PEPPER });
+      if (!vr.ok) return { ok: false, error: "密码不正确" };
+      if (vr.needsUpgrade) {
+        try {
+          const up = await hashPasswordCloud(plain, { pepper: PASSWORD_PEPPER });
+          await execTurso("UPDATE registrations SET password_hash=? WHERE username=? AND review_status='approved'", [up, username]);
+          await execTurso("UPDATE users SET password_hash=?, updated_at=? WHERE id=?", [up, new Date().toISOString(), username]);
+        } catch (e) {}
+      }
+      return { ok: true };
     }
     async function getAccountEmail(username) {
       try {
@@ -2955,7 +3315,7 @@ export default async function (req) {
       const s = await requireSession();
       if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
       const body = await bodyJson();
-      const vr = await verifyAccountPassword(s.username, body.passwordHash);
+      const vr = await verifyAccountPassword(s.username, body.password);
       if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
       const email = await getAccountEmail(s.username);
       return jsonResponse({ ok: true, email: email });
@@ -2967,7 +3327,7 @@ export default async function (req) {
       const s = await requireSession();
       if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
       const body = await bodyJson();
-      const vr = await verifyAccountPassword(s.username, body.passwordHash);
+      const vr = await verifyAccountPassword(s.username, body.password);
       if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
       const email = (await getAccountEmail(s.username)).toLowerCase();
       if (!email) return jsonResponse({ ok: true, codeSent: false, manualReviewAvailable: true, message: "当前账号未绑定邮箱，无法发送验证码，请提交人工审核" });
@@ -3000,7 +3360,7 @@ export default async function (req) {
       const s = await requireSession();
       if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
       const body = await bodyJson();
-      const vr = await verifyAccountPassword(s.username, body.passwordHash);
+      const vr = await verifyAccountPassword(s.username, body.password);
       if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
       const email = (await getAccountEmail(s.username)).toLowerCase();
       const code = String(body.code || "").trim();
@@ -3024,7 +3384,7 @@ export default async function (req) {
       const s = await requireSession();
       if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
       const body = await bodyJson();
-      const vr = await verifyAccountPassword(s.username, body.passwordHash);
+      const vr = await verifyAccountPassword(s.username, body.password);
       if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
       const pendingVouchers = await countPendingVouchers(s.username);
       return jsonResponse({ ok: true, pendingVouchers: pendingVouchers });
@@ -3039,7 +3399,7 @@ export default async function (req) {
       if (String(body.confirmation || "").trim() !== "我已经确认注销") {
         return jsonResponse({ error: "确认文字不正确，请输入：我已经确认注销" }, 400);
       }
-      const vr = await verifyAccountPassword(s.username, body.passwordHash);
+      const vr = await verifyAccountPassword(s.username, body.password);
       if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
       const email = (await getAccountEmail(s.username)).toLowerCase();
       const code = String(body.code || "").trim();
@@ -3067,7 +3427,7 @@ export default async function (req) {
       if (String(body.confirmation || "").trim() !== "我已经确认注销") {
         return jsonResponse({ error: "确认文字不正确，请输入：我已经确认注销" }, 400);
       }
-      const vr = await verifyAccountPassword(s.username, body.passwordHash);
+      const vr = await verifyAccountPassword(s.username, body.password);
       if (!vr.ok) return jsonResponse({ error: vr.error }, 400);
       const pendingVouchers = await countPendingVouchers(s.username);
       if (pendingVouchers > 0) {
@@ -3159,9 +3519,8 @@ export default async function (req) {
 
       const emailLower = String(email).toLowerCase();
       const now = new Date().toISOString();
-      const passwordHash = (clientHash && String(clientHash).startsWith("sha256$"))
-        ? clientHash
-        : await hashPassword(password);
+      // 口令由后端派生（忽略旧前端传来的 passwordHash，避免弱摘要/客户端伪造）
+      const passwordHash = await hashPasswordCloud(String(password), { pepper: PASSWORD_PEPPER });
 
       // 查重
       const { data: userCheck } = await execTurso("SELECT id FROM users WHERE id=?", [username]);

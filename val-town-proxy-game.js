@@ -70,7 +70,16 @@ export default async function (req) {
 
     // ========== 会话校验 ==========
     async function requireSession() {
-      const token = (req.headers.get("x-session-token") || "").trim();
+      let token = (req.headers.get("x-session-token") || "").trim();
+      if (!token) {
+        const cookieRaw = String(req.headers.get("cookie") || "");
+        const cm = {};
+        cookieRaw.split(";").forEach(function (part) {
+          const i = part.indexOf("=");
+          if (i > 0) cm[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+        });
+        token = cm["__Host-jit_sid"] || cm["jit_sid"] || "";
+      }
       if (!token) return { error:"缺少登录会话" };
       // 1) 优先查自己的 Turso 库
       const q = await execTurso("SELECT username, role, expires_at FROM sessions WHERE token=?",[token]);

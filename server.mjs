@@ -187,7 +187,13 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === "/health/mail-diag") {
       // 管理后台诊断接口：必须携带有效的管理员会话，否则拒绝（此前无鉴权会暴露邮件通道与日志）
-      const adminTok = firstHeader(req.headers["x-session-token"]) || firstHeader(req.headers["x-admin-token"]);
+      const cookieMap = {};
+      String(req.headers.cookie || "").split(";").forEach(function (part) {
+        const i = part.indexOf("=");
+        if (i > 0) cookieMap[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+      });
+      const adminTok = firstHeader(req.headers["x-session-token"]) || firstHeader(req.headers["x-admin-token"]) ||
+        cookieMap["__Host-jit_admin_sid"] || cookieMap["jit_admin_sid"] || "";
       const isAdmin = await verifyAdminSessionToken(adminTok);
       if (!isAdmin) {
         res.writeHead(401, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
