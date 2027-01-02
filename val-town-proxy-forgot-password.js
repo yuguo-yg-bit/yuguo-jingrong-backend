@@ -33,7 +33,9 @@ export default async function (req) {
     return {
       "Access-Control-Allow-Origin": origin,
       "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, X-Auth-Token, X-Session-Token",
+      "Access-Control-Allow-Headers": "Content-Type, X-Auth-Token, X-Session-Token, X-Session-Mode, X-Session-Kind",
+      // 前端 fetch 携带 credentials: include，预检响应必须包含本头，否则浏览器直接拦截（表现为"网络错误"）
+      "Access-Control-Allow-Credentials": "true",
       "Access-Control-Max-Age": "86400",
       "Vary": "Origin",
     };
