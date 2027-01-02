@@ -352,7 +352,7 @@ export default async function (req) {
     }
 
  if (path === "/health") {
-      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-reg3-20270102-a" });
+      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-recharge-20270102-a" });
     }
 
     // ========== 国家/地区判断（用于地区限制） ==========
@@ -396,6 +396,8 @@ export default async function (req) {
         "CREATE TABLE IF NOT EXISTS yuguo_id_docs (doc_no TEXT PRIMARY KEY, pw_hash TEXT NOT NULL, holder_name TEXT DEFAULT '', bound_user_id TEXT DEFAULT '', bound_at TEXT DEFAULT '', status TEXT DEFAULT 'active', created_at TEXT, updated_at TEXT, preset_cents INTEGER NOT NULL DEFAULT 0)",
         "ALTER TABLE yuguo_id_docs ADD COLUMN preset_cents INTEGER NOT NULL DEFAULT 0",
         "CREATE TABLE IF NOT EXISTS wallet_ledger (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, delta_cents INTEGER NOT NULL DEFAULT 0, balance_after_cents INTEGER NOT NULL DEFAULT 0, reason TEXT DEFAULT '', operator TEXT DEFAULT '', created_at TEXT)",
+        // 充值申请：用户在前端直接提交（金额 + 玉国金融卡号 + 口令摘要），管理员审核后入账
+        "CREATE TABLE IF NOT EXISTS recharge_requests (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, amount TEXT DEFAULT '', card_no TEXT DEFAULT '', pw_hash TEXT DEFAULT '', status TEXT DEFAULT 'pending', created_at TEXT, updated_at TEXT, operator TEXT DEFAULT '', note TEXT DEFAULT '')",
       ];
       _schemaEnsurePromise = Promise.allSettled(schemaTasks.map(function (sql) {
         return execTurso(sql, []);
@@ -436,7 +438,7 @@ export default async function (req) {
       "user_levels","lottery_tickets","lottery_records","win_wall","risk_control",
       "user_monthly_rewards","user_outfits","community_statuses","community_likes","community_comments","community_bans","email_verifications","sqlite_sequence","ledger","audit_logs","sessions","farm_data",
       "game_shop_stock","game_shelves","game_farm_plots","game_engine_state","game_engine_log",
-      "wallet_accounts","wallet_ledger","yuguo_id_docs"
+      "wallet_accounts","wallet_ledger","yuguo_id_docs","recharge_requests"
     ];
     const DANGER_KEYWORDS = ["DROP","ATTACH","DETACH","VACUUM","REINDEX","TRIGGER","TRUNCATE","PRAGMA"];
 
@@ -487,7 +489,7 @@ export default async function (req) {
       // 8) 身份/账务类表禁止走通用 SQL 通道：
       //    管理员后台只需要读，写必须走具名操作，
       //    避免“一条 UPDATE 就把任意账号改成 admin / 直接造一条会话”。
-      const SENSITIVE_WRITE = ["sessions","oauth_tokens","users","registrations","ledger","audit_logs","email_verifications","email_bindings","wallet_accounts","wallet_ledger","yuguo_id_docs"];
+      const SENSITIVE_WRITE = ["sessions","oauth_tokens","users","registrations","ledger","audit_logs","email_verifications","email_bindings","wallet_accounts","wallet_ledger","yuguo_id_docs","recharge_requests"];
       if (/^(INSERT|UPDATE|DELETE|REPLACE)\s/i.test(trimmed)) {
         for (let i = 0; i < SENSITIVE_WRITE.length; i++) {
           const t = SENSITIVE_WRITE[i];
@@ -3142,6 +3144,103 @@ export default async function (req) {
       return jsonResponse(await walletSnapshot(userId));
     }
 
+    // ========== 充值申请：用户直接提交（金额 + 玉国金融卡号 + 口令摘要），管理员审核后入账 ==========
+    if (path === "/wallet/recharge-request" && req.method === "POST") {
+      const bad = verifyActionName("api:wallet/recharge-request");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      const userId = String(s.username || "");
+      const body = await bodyJson();
+      const amount = String((body && body.amount) == null ? "" : String(body.amount)).trim().slice(0, 20);
+      const cardNo = String((body && body.cardNo) || "").trim().slice(0, 64);
+      const pwHash = String((body && body.pwHash) || "").slice(0, 200);
+      // 按需求：不做多余校验，只要求关键项非空即可提交
+      if (!amount) return jsonResponse({ error: "请填写充值金额" }, 400);
+      if (!cardNo) return jsonResponse({ error: "请填写玉国金融卡号" }, 400);
+      if (await guardRate("recharge_req:" + userId, 10, 3600)) {
+        return jsonResponse({ error: "提交过于频繁，请 1 小时后再试" }, 429);
+      }
+      const now = new Date().toISOString();
+      const rid = "rc_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      try {
+        await execTurso("CREATE TABLE IF NOT EXISTS recharge_requests (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, amount TEXT DEFAULT '', card_no TEXT DEFAULT '', pw_hash TEXT DEFAULT '', status TEXT DEFAULT 'pending', created_at TEXT, updated_at TEXT, operator TEXT DEFAULT '', note TEXT DEFAULT '')", []);
+      } catch (e) {}
+      const r = await execTurso(
+        "INSERT INTO recharge_requests (id, user_id, amount, card_no, pw_hash, status, created_at, updated_at) VALUES (?,?,?,?,?,'pending',?,?)",
+        [rid, userId, amount, cardNo, pwHash, now, now]
+      );
+      if (!r.ok) return jsonResponse({ error: "提交失败，请稍后重试" }, 500);
+      logAudit("WALLET_RECHARGE_REQ", userId, "recharge_requests", rid, "提交充值申请：金额=" + amount, "/wallet/recharge-request", "", "ok");
+      return jsonResponse({ ok: true, requestId: rid, message: "充值申请已提交，等待管理员审核" });
+    }
+
+    if (path === "/wallet/admin/recharges" && req.method === "POST") {
+      const bad = verifyActionName("api:wallet/admin/recharges");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      if (s.role !== "admin") return jsonResponse({ error: "无权访问" }, 403);
+      const rows = await dbAll(
+        "SELECT id, user_id, amount, card_no, status, created_at, updated_at, operator, note FROM recharge_requests ORDER BY created_at DESC LIMIT 200", []
+      );
+      const items = (rows || []).map(function (r) {
+        const card = String(r[3] || "");
+        const masked = card.length > 6 ? card.slice(0, 4) + "****" + card.slice(-4) : card;
+        return {
+          id: String(r[0] || ""), userId: String(r[1] || ""), amount: String(r[2] || ""),
+          cardMasked: masked, status: String(r[4] || "pending"), createdAt: String(r[5] || ""),
+          updatedAt: String(r[6] || ""), operator: String(r[7] || ""), note: String(r[8] || "")
+        };
+      });
+      return jsonResponse({ ok: true, items: items });
+    }
+
+    if ((path === "/wallet/admin/recharge/approve" || path === "/wallet/admin/recharge/reject") && req.method === "POST") {
+      const isApprove = path.indexOf("/approve") !== -1;
+      const bad = verifyActionName("api:wallet/admin/recharge/" + (isApprove ? "approve" : "reject"));
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      if (s.role !== "admin") return jsonResponse({ error: "无权操作" }, 403);
+      const body = await bodyJson();
+      const rid = String((body && body.id) || "").trim();
+      const note = String((body && body.note) || "").trim().slice(0, 100);
+      if (!rid) return jsonResponse({ error: "缺少申请编号" }, 400);
+      const row = await dbOne("SELECT user_id, amount, status FROM recharge_requests WHERE id=?", [rid]);
+      if (!row) return jsonResponse({ error: "申请不存在" }, 404);
+      const status = String(row[2] || "pending");
+      if (status !== "pending") return jsonResponse({ error: "该申请已处理（" + status + "）" }, 409);
+      const now = new Date().toISOString();
+      const targetUser = String(row[0] || "");
+      if (!isApprove) {
+        await execTurso("UPDATE recharge_requests SET status='rejected', operator=?, note=?, updated_at=? WHERE id=?", [s.username, note, now, rid]);
+        logAudit("WALLET_RECHARGE_REJ", s.username, "recharge_requests", rid, "拒绝充值申请（" + targetUser + "）", path, "", "ok");
+        return jsonResponse({ ok: true, status: "rejected" });
+      }
+      // 批准：金额（玉币）入账，复用余额调整的记账逻辑
+      const amount = Number(row[1]);
+      if (!isFinite(amount) || amount <= 0) {
+        await execTurso("UPDATE recharge_requests SET status='rejected', operator=?, note=?, updated_at=? WHERE id=?", [s.username, "金额无效", now, rid]);
+        return jsonResponse({ error: "该申请金额无效，已按拒绝处理" }, 400);
+      }
+      const cents = Math.round(amount * 100);
+      const doc = await dbOne("SELECT doc_no FROM yuguo_id_docs WHERE bound_user_id=? LIMIT 1", [targetUser]);
+      if (!doc) return jsonResponse({ error: "该用户尚未绑定玉国个人身份证明，无法入账" }, 400);
+      let w = await dbOne("SELECT balance_cents FROM wallet_accounts WHERE user_id=? LIMIT 1", [targetUser]);
+      if (!w) {
+        try { await execTurso("INSERT OR IGNORE INTO wallet_accounts (user_id, balance_cents, created_at, updated_at) VALUES (?,0,?,?)", [targetUser, now, now]); } catch (e) {}
+        w = [0];
+      }
+      const cur = Math.max(0, parseInt(w[0], 10) || 0);
+      const after = cur + cents;
+      await execTurso("UPDATE wallet_accounts SET balance_cents=?, updated_at=? WHERE user_id=?", [after, now, targetUser]);
+      await walletLedgerAdd(targetUser, cents, after, "充值申请审核通过" + (note ? ("：" + note) : ""), s.username);
+      await execTurso("UPDATE recharge_requests SET status='approved', operator=?, note=?, updated_at=? WHERE id=?", [s.username, note, now, rid]);
+      logAudit("WALLET_RECHARGE_OK", s.username, "recharge_requests", rid, "充值申请通过 +" + (cents / 100) + " 玉币 → " + targetUser, path, "", "ok");
+      return jsonResponse({ ok: true, status: "approved", balanceCents: after, balance: after / 100 });
+    }
+
     if (path === "/wallet/admin/list" && req.method === "POST") {
       const bad = verifyActionName("api:wallet/admin/list");
       if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
@@ -3611,6 +3710,11 @@ export default async function (req) {
       if (permitCode !== "023809") {
         return jsonResponse({ error: "玉国允许个人行为码不正确，请核对后重新输入", code: "PERMIT_CODE_INVALID" }, 403);
       }
+      // 身份证明文件占用检查：已被其他账号绑定则拒绝申请（注册即自动绑定，见下方）
+      const _docOwner = await dbOne("SELECT bound_user_id FROM yuguo_id_docs WHERE doc_no=?", [idDocument]);
+      if (_docOwner && String(_docOwner[0] || "") && String(_docOwner[0]) !== username) {
+        return jsonResponse({ error: "该玉国个人身份证明文件已绑定其他玉国账号，请更换后重试", code: "ID_DOC_TAKEN" }, 409);
+      }
 
       // 校验验证码记录（发码阶段只存邮箱与验证码）
       const vrow = await dbOne(
@@ -3626,6 +3730,8 @@ export default async function (req) {
 
       // 口令由后端派生（前端不参与哈希）
       const passwordHash = await hashPasswordCloud(password, { pepper: PASSWORD_PEPPER });
+      // 证件使用密码同样只在服务端哈希，落库存哈希不再存明文
+      const docPasswordHash = await hashPasswordCloud(idDocumentPassword, { pepper: PASSWORD_PEPPER });
 
       // 查重
       const { data: userCheck } = await execTurso("SELECT id FROM users WHERE id=?", [username]);
@@ -3652,7 +3758,7 @@ export default async function (req) {
       const regId = crypto.randomUUID ? crypto.randomUUID() : (Date.now().toString(36) + Math.random().toString(36).substring(2,15));
       await execTurso(
         "INSERT OR REPLACE INTO registrations (id, username, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, oauth_email, email, created_at, id_document, id_document_password, permit_code) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [regId, username, passwordHash, fullName, birthdate, country, province, city, referrer, "pending", "email", emailLower, emailLower, emailLower, now, idDocument, idDocumentPassword, permitCode]
+        [regId, username, passwordHash, fullName, birthdate, country, province, city, referrer, "pending", "email", emailLower, emailLower, emailLower, now, idDocument, docPasswordHash, permitCode]
       );
       await execTurso(
         "INSERT INTO users (id, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, email, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET oauth_provider=EXCLUDED.oauth_provider, oauth_id=EXCLUDED.oauth_id, email=EXCLUDED.email, updated_at=EXCLUDED.updated_at",
@@ -3661,8 +3767,33 @@ export default async function (req) {
       // 资料回写验证记录留档，并标记已验证
       await execTurso(
         "UPDATE email_verifications SET status='verified', verified_at=?, username=?, full_name=?, birthdate=?, country=?, province=?, city=?, referrer=?, id_document=?, id_document_password=?, permit_code=? WHERE email=? AND purpose='register'",
-        [now, username, fullName, birthdate, country, province, city, referrer, idDocument, idDocumentPassword, permitCode, emailLower]
+        [now, username, fullName, birthdate, country, province, city, referrer, idDocument, docPasswordHash, permitCode, emailLower]
       );
+
+      // 注册资料中的身份证明文件自动登记并绑定：用户审核通过登录后无需再手动绑定
+      let _docAutoBound = false;
+      try {
+        const docNow = new Date().toISOString();
+        const docRecheck = await dbOne("SELECT bound_user_id FROM yuguo_id_docs WHERE doc_no=?", [idDocument]);
+        if (!docRecheck) {
+          await execTurso(
+            "INSERT INTO yuguo_id_docs (doc_no, pw_hash, holder_name, bound_user_id, bound_at, status, created_at, updated_at, preset_cents) VALUES (?,?,?,?,?,'active',?,?,0)",
+            [idDocument, docPasswordHash, fullName, username, docNow, docNow, docNow]
+          );
+          _docAutoBound = true;
+        } else if (!String(docRecheck[0] || "")) {
+          // 管理员已预登记但未绑定：保留管理员设置的使用密码，只做绑定
+          await execTurso(
+            "UPDATE yuguo_id_docs SET bound_user_id=?, bound_at=?, updated_at=? WHERE doc_no=? AND (bound_user_id='' OR bound_user_id IS NULL)",
+            [username, docNow, docNow, idDocument]
+          );
+          _docAutoBound = true;
+        }
+        if (_docAutoBound) {
+          await execTurso("INSERT OR IGNORE INTO wallet_accounts (user_id, balance_cents, created_at, updated_at) VALUES (?,0,?,?)", [username, docNow, docNow]);
+          logAudit("WALLET_BIND", username, "yuguo_id_docs", idDocument, "注册资料自动绑定身份证明文件", "/oauth/email/apply", "", "ok");
+        }
+      } catch (e) { _docAutoBound = false; }
 
       // 不签发登录 token，等待管理员审核通过后使用注册密码登录
       return jsonResponse({
