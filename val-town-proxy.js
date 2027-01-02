@@ -352,7 +352,7 @@ export default async function (req) {
     }
 
  if (path === "/health") {
-      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-doccheck-20270102-a" });
+      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-thirdpay-20270102-b" });
     }
 
     // ========== 国家/地区判断（用于地区限制） ==========
@@ -398,6 +398,8 @@ export default async function (req) {
         "CREATE TABLE IF NOT EXISTS wallet_ledger (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, delta_cents INTEGER NOT NULL DEFAULT 0, balance_after_cents INTEGER NOT NULL DEFAULT 0, reason TEXT DEFAULT '', operator TEXT DEFAULT '', created_at TEXT)",
         // 充值申请：用户在前端直接提交（金额 + 玉国金融卡号 + 口令摘要），管理员审核后入账
         "CREATE TABLE IF NOT EXISTS recharge_requests (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, amount TEXT DEFAULT '', card_no TEXT DEFAULT '', pw_hash TEXT DEFAULT '', status TEXT DEFAULT 'pending', created_at TEXT, updated_at TEXT, operator TEXT DEFAULT '', note TEXT DEFAULT '')",
+        // 第三方支付流水：玉国个人钱包为合作站点扣款的订单流水（订单号唯一，防重复支付）
+        "CREATE TABLE IF NOT EXISTS third_party_payments (order_no TEXT PRIMARY KEY, user_id TEXT NOT NULL, product TEXT DEFAULT '', amount_cny_cents INTEGER DEFAULT 0, coin_cents INTEGER DEFAULT 0, origin TEXT DEFAULT '', status TEXT DEFAULT 'paid', created_at TEXT)",
       ];
       _schemaEnsurePromise = Promise.allSettled(schemaTasks.map(function (sql) {
         return execTurso(sql, []);
@@ -438,7 +440,7 @@ export default async function (req) {
       "user_levels","lottery_tickets","lottery_records","win_wall","risk_control",
       "user_monthly_rewards","user_outfits","community_statuses","community_likes","community_comments","community_bans","email_verifications","sqlite_sequence","ledger","audit_logs","sessions","farm_data",
       "game_shop_stock","game_shelves","game_farm_plots","game_engine_state","game_engine_log",
-      "wallet_accounts","wallet_ledger","yuguo_id_docs","recharge_requests"
+      "wallet_accounts","wallet_ledger","yuguo_id_docs","recharge_requests","third_party_payments"
     ];
     const DANGER_KEYWORDS = ["DROP","ATTACH","DETACH","VACUUM","REINDEX","TRIGGER","TRUNCATE","PRAGMA"];
 
@@ -489,7 +491,7 @@ export default async function (req) {
       // 8) 身份/账务类表禁止走通用 SQL 通道：
       //    管理员后台只需要读，写必须走具名操作，
       //    避免“一条 UPDATE 就把任意账号改成 admin / 直接造一条会话”。
-      const SENSITIVE_WRITE = ["sessions","oauth_tokens","users","registrations","ledger","audit_logs","email_verifications","email_bindings","wallet_accounts","wallet_ledger","yuguo_id_docs","recharge_requests"];
+      const SENSITIVE_WRITE = ["sessions","oauth_tokens","users","registrations","ledger","audit_logs","email_verifications","email_bindings","wallet_accounts","wallet_ledger","yuguo_id_docs","recharge_requests","third_party_payments"];
       if (/^(INSERT|UPDATE|DELETE|REPLACE)\s/i.test(trimmed)) {
         for (let i = 0; i < SENSITIVE_WRITE.length; i++) {
           const t = SENSITIVE_WRITE[i];
@@ -3239,6 +3241,62 @@ export default async function (req) {
       await execTurso("UPDATE recharge_requests SET status='approved', operator=?, note=?, updated_at=? WHERE id=?", [s.username, note, now, rid]);
       logAudit("WALLET_RECHARGE_OK", s.username, "recharge_requests", rid, "充值申请通过 +" + (cents / 100) + " 玉币 → " + targetUser, path, "", "ok");
       return jsonResponse({ ok: true, status: "approved", balanceCents: after, balance: after / 100 });
+    }
+
+    // ========== 第三方支付：玉国个人钱包作为支付渠道，为合作站点（玉国科技官网）扣款 ==========
+    if (path === "/wallet/thirdpay" && req.method === "POST") {
+      const bad = verifyActionName("api:wallet/thirdpay");
+      if (bad) return jsonResponse({ error: bad.error, code: bad.code }, 401);
+      const s = await requireSession();
+      if (s.error) return jsonResponse({ error: s.error, code: s.code }, 401);
+      const userId = String(s.username || "");
+      const body = await bodyJson();
+      const orderNo = String((body && body.orderNo) || "").trim().slice(0, 64);
+      const product = String((body && body.product) || "").trim().slice(0, 100);
+      const origin = String((body && body.origin) || "").trim().slice(0, 100);
+      const amountYuan = Number(body && body.amountYuan);
+      if (!orderNo) return jsonResponse({ error: "缺少订单号" }, 400);
+      if (!isFinite(amountYuan) || amountYuan <= 0) return jsonResponse({ error: "支付金额不正确" }, 400);
+      if (amountYuan > 1000000) return jsonResponse({ error: "支付金额超出允许范围" }, 400);
+      // 1 玉币 = 10 元人民币：扣减玉币分 = 人民币元 × 10
+      const coinCents = Math.round(amountYuan * 10);
+      if (await guardRate("thirdpay:" + userId, 20, 600)) {
+        return jsonResponse({ error: "操作过于频繁，请稍后再试" }, 429);
+      }
+      // 防重复支付：同一订单号只允许扣一次
+      try {
+        const dup = await dbOne("SELECT status FROM third_party_payments WHERE order_no=?", [orderNo]);
+        if (dup) {
+          return jsonResponse({ error: dup[0] === "paid" ? "该订单已支付过，请勿重复支付" : "该订单存在支付记录（" + dup[0] + "）" }, 409);
+        }
+      } catch (e) {}
+      let w = await dbOne("SELECT balance_cents FROM wallet_accounts WHERE user_id=? LIMIT 1", [userId]);
+      if (!w) return jsonResponse({ error: "您尚未开通玉国个人钱包，请先绑定身份证明文件" }, 400);
+      const cur = Math.max(0, parseInt(w[0], 10) || 0);
+      if (cur < coinCents) {
+        return jsonResponse({
+          error: "钱包余额不足：需支付 " + (coinCents / 100) + " 玉币（¥" + amountYuan.toFixed(2) + "），当前余额 " + (cur / 100) + " 玉币。请先充值。",
+          code: "INSUFFICIENT_BALANCE"
+        }, 400);
+      }
+      const now = new Date().toISOString();
+      try {
+        await execTurso("CREATE TABLE IF NOT EXISTS third_party_payments (order_no TEXT PRIMARY KEY, user_id TEXT NOT NULL, product TEXT DEFAULT '', amount_cny_cents INTEGER DEFAULT 0, coin_cents INTEGER DEFAULT 0, origin TEXT DEFAULT '', status TEXT DEFAULT 'paid', created_at TEXT)", []);
+      } catch (e) {}
+      const after = cur - coinCents;
+      await execTurso("UPDATE wallet_accounts SET balance_cents=?, updated_at=? WHERE user_id=?", [after, now, userId]);
+      await walletLedgerAdd(userId, -coinCents, after, "第三方支付：" + (product || "商品") + "（订单 " + orderNo + "）", origin || "thirdpay");
+      await execTurso(
+        "INSERT OR REPLACE INTO third_party_payments (order_no, user_id, product, amount_cny_cents, coin_cents, origin, status, created_at) VALUES (?,?,?,?,?,?,'paid',?)",
+        [orderNo, userId, product, Math.round(amountYuan * 100), coinCents, origin, now]
+      );
+      logAudit("WALLET_THIRDPAY", userId, "third_party_payments", orderNo,
+        "第三方支付 ¥" + amountYuan.toFixed(2) + "（-" + (coinCents / 100) + " 玉币）：" + (product || ""), "/wallet/thirdpay", "", "ok");
+      return jsonResponse({
+        ok: true, orderNo: orderNo, paidYuan: amountYuan, coinCents: coinCents,
+        balanceCents: after, balance: after / 100,
+        message: "支付成功：已扣款 " + (coinCents / 100) + " 玉币（¥" + amountYuan.toFixed(2) + "）"
+      });
     }
 
     if (path === "/wallet/admin/list" && req.method === "POST") {
