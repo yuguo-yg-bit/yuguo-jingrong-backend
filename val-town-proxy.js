@@ -352,7 +352,7 @@ export default async function (req) {
     }
 
  if (path === "/health") {
-      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-recharge-20270102-a" });
+      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-doccheck-20270102-a" });
     }
 
     // ========== 国家/地区判断（用于地区限制） ==========
@@ -3625,6 +3625,35 @@ export default async function (req) {
 
     // ========== 注册强制邮箱验证（仅 Mailtrap，验证通过后再提交人工审核） ==========
     // ========== 三步注册 · 第2步：发送邮箱验证码（只传邮箱；资料在第3步随验证码一起提交） ==========
+    // ========== 注册第1步：身份证明文件即时校验（号码已登记 + 使用密码正确 + 未被其他账号绑定） ==========
+    if (path === "/oauth/email/doc-precheck" && req.method === "POST") {
+      const body = await bodyJson();
+      const docNo = String((body && body.docNo) || "").trim().slice(0, 64);
+      const docPassword = typeof (body && body.docPassword) === "string" ? body.docPassword : "";
+      if (!docNo) return jsonResponse({ error: "请输入玉国个人身份证明文件号码" }, 400);
+      if (!docPassword) return jsonResponse({ error: "请输入玉国个人身份证明文件使用密码" }, 400);
+      // 防爆破：同一 IP 10 分钟最多 10 次
+      const { ip: pcIp } = getClientInfo();
+      if (await guardRate("doc_precheck:" + pcIp, 10, 600)) {
+        return jsonResponse({ error: "尝试次数过多，请 10 分钟后再试" }, 429);
+      }
+      const pcDoc = await dbOne("SELECT pw_hash, bound_user_id, status FROM yuguo_id_docs WHERE doc_no=?", [docNo]);
+      if (!pcDoc || String(pcDoc[2] || "active") === "revoked") {
+        logAudit("DOC_PRECHECK", "", "yuguo_id_docs", docNo, "注册校验失败：身份证明文件不存在", "/oauth/email/doc-precheck", pcIp, "failed");
+        return jsonResponse({ error: "玉国个人身份证明文件号码不存在，请联系管理员登记" }, 400);
+      }
+      if (String(pcDoc[1] || "")) {
+        logAudit("DOC_PRECHECK", "", "yuguo_id_docs", docNo, "注册校验失败：文件已绑定其他账号", "/oauth/email/doc-precheck", pcIp, "failed");
+        return jsonResponse({ error: "该玉国个人身份证明文件已绑定其他玉国账号", code: "ID_DOC_TAKEN" }, 409);
+      }
+      const pcVr = await verifyPasswordHash(docPassword, String(pcDoc[0] || ""));
+      if (!pcVr.ok) {
+        logAudit("DOC_PRECHECK", "", "yuguo_id_docs", docNo, "注册校验失败：使用密码错误", "/oauth/email/doc-precheck", pcIp, "failed");
+        return jsonResponse({ error: "玉国个人身份证明文件使用密码错误" }, 400);
+      }
+      return jsonResponse({ ok: true, message: "身份证明文件校验通过" });
+    }
+
     if (path === "/oauth/email/apply-send-code" && req.method === "POST") {
       const { email, turnstileToken } = await bodyJson();
       if (!email) return jsonResponse({ error: "缺少邮箱地址" }, 400);
@@ -3710,11 +3739,19 @@ export default async function (req) {
       if (permitCode !== "023809") {
         return jsonResponse({ error: "玉国允许个人行为码不正确，请核对后重新输入", code: "PERMIT_CODE_INVALID" }, 403);
       }
-      // 身份证明文件占用检查：已被其他账号绑定则拒绝申请（注册即自动绑定，见下方）
-      const _docOwner = await dbOne("SELECT bound_user_id FROM yuguo_id_docs WHERE doc_no=?", [idDocument]);
-      if (_docOwner && String(_docOwner[0] || "") && String(_docOwner[0]) !== username) {
+      // 身份证明文件严格校验：必须已登记、使用密码正确、且未被其他账号绑定
+      const _doc = await dbOne("SELECT pw_hash, bound_user_id, status FROM yuguo_id_docs WHERE doc_no=?", [idDocument]);
+      if (!_doc || String(_doc[2] || "active") === "revoked") {
+        return jsonResponse({ error: "玉国个人身份证明文件号码不存在，请联系管理员登记", code: "ID_DOC_NOT_FOUND" }, 400);
+      }
+      if (String(_doc[1] || "") && String(_doc[1]) !== username) {
         return jsonResponse({ error: "该玉国个人身份证明文件已绑定其他玉国账号，请更换后重试", code: "ID_DOC_TAKEN" }, 409);
       }
+      const _docVr = await verifyPasswordHash(idDocumentPassword, String(_doc[0] || ""));
+      if (!_docVr.ok) {
+        return jsonResponse({ error: "玉国个人身份证明文件使用密码错误", code: "ID_DOC_PASSWORD_INVALID" }, 400);
+      }
+      const docRegistryHash = String(_doc[0] || "");
 
       // 校验验证码记录（发码阶段只存邮箱与验证码）
       const vrow = await dbOne(
@@ -3730,8 +3767,6 @@ export default async function (req) {
 
       // 口令由后端派生（前端不参与哈希）
       const passwordHash = await hashPasswordCloud(password, { pepper: PASSWORD_PEPPER });
-      // 证件使用密码同样只在服务端哈希，落库存哈希不再存明文
-      const docPasswordHash = await hashPasswordCloud(idDocumentPassword, { pepper: PASSWORD_PEPPER });
 
       // 查重
       const { data: userCheck } = await execTurso("SELECT id FROM users WHERE id=?", [username]);
@@ -3758,7 +3793,7 @@ export default async function (req) {
       const regId = crypto.randomUUID ? crypto.randomUUID() : (Date.now().toString(36) + Math.random().toString(36).substring(2,15));
       await execTurso(
         "INSERT OR REPLACE INTO registrations (id, username, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, oauth_email, email, created_at, id_document, id_document_password, permit_code) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [regId, username, passwordHash, fullName, birthdate, country, province, city, referrer, "pending", "email", emailLower, emailLower, emailLower, now, idDocument, docPasswordHash, permitCode]
+        [regId, username, passwordHash, fullName, birthdate, country, province, city, referrer, "pending", "email", emailLower, emailLower, emailLower, now, idDocument, docRegistryHash, permitCode]
       );
       await execTurso(
         "INSERT INTO users (id, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, email, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET oauth_provider=EXCLUDED.oauth_provider, oauth_id=EXCLUDED.oauth_id, email=EXCLUDED.email, updated_at=EXCLUDED.updated_at",
@@ -3767,22 +3802,15 @@ export default async function (req) {
       // 资料回写验证记录留档，并标记已验证
       await execTurso(
         "UPDATE email_verifications SET status='verified', verified_at=?, username=?, full_name=?, birthdate=?, country=?, province=?, city=?, referrer=?, id_document=?, id_document_password=?, permit_code=? WHERE email=? AND purpose='register'",
-        [now, username, fullName, birthdate, country, province, city, referrer, idDocument, docPasswordHash, permitCode, emailLower]
+        [now, username, fullName, birthdate, country, province, city, referrer, idDocument, docRegistryHash, permitCode, emailLower]
       );
 
-      // 注册资料中的身份证明文件自动登记并绑定：用户审核通过登录后无需再手动绑定
+      // 证件已通过上方严格校验（存在 + 密码正确 + 未被他人绑定）：
+      // 此处自动绑定到新账号并开通钱包，用户审核通过登录后无需再手动绑定
       let _docAutoBound = false;
       try {
         const docNow = new Date().toISOString();
-        const docRecheck = await dbOne("SELECT bound_user_id FROM yuguo_id_docs WHERE doc_no=?", [idDocument]);
-        if (!docRecheck) {
-          await execTurso(
-            "INSERT INTO yuguo_id_docs (doc_no, pw_hash, holder_name, bound_user_id, bound_at, status, created_at, updated_at, preset_cents) VALUES (?,?,?,?,?,'active',?,?,0)",
-            [idDocument, docPasswordHash, fullName, username, docNow, docNow, docNow]
-          );
-          _docAutoBound = true;
-        } else if (!String(docRecheck[0] || "")) {
-          // 管理员已预登记但未绑定：保留管理员设置的使用密码，只做绑定
+        if (!String(_doc[1] || "")) {
           await execTurso(
             "UPDATE yuguo_id_docs SET bound_user_id=?, bound_at=?, updated_at=? WHERE doc_no=? AND (bound_user_id='' OR bound_user_id IS NULL)",
             [username, docNow, docNow, idDocument]
@@ -3791,7 +3819,7 @@ export default async function (req) {
         }
         if (_docAutoBound) {
           await execTurso("INSERT OR IGNORE INTO wallet_accounts (user_id, balance_cents, created_at, updated_at) VALUES (?,0,?,?)", [username, docNow, docNow]);
-          logAudit("WALLET_BIND", username, "yuguo_id_docs", idDocument, "注册资料自动绑定身份证明文件", "/oauth/email/apply", "", "ok");
+          logAudit("WALLET_BIND", username, "yuguo_id_docs", idDocument, "注册校验通过后自动绑定身份证明文件", "/oauth/email/apply", "", "ok");
         }
       } catch (e) { _docAutoBound = false; }
 
