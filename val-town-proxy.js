@@ -352,7 +352,7 @@ export default async function (req) {
     }
 
  if (path === "/health") {
-      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-reg-20270102-a" });
+      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-reg3-20270102-a" });
     }
 
     // ========== 国家/地区判断（用于地区限制） ==========
@@ -3525,23 +3525,11 @@ export default async function (req) {
     }
 
     // ========== 注册强制邮箱验证（仅 Mailtrap，验证通过后再提交人工审核） ==========
+    // ========== 三步注册 · 第2步：发送邮箱验证码（只传邮箱；资料在第3步随验证码一起提交） ==========
     if (path === "/oauth/email/apply-send-code" && req.method === "POST") {
-      const { email, username, password, passwordHash: clientHash, fullName, birthdate, country, province, city, referrer, idDocument, permitCode, turnstileToken } = await bodyJson();
-      if (!email || !username || !password) return jsonResponse({ error: "缺少必填字段" }, 400);
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return jsonResponse({ error: "邮箱格式不正确" }, 400);
-      if (!/^(?=.*[A-Za-z])(?=.*\d).{8,}$/.test(String(password))) return jsonResponse({ error: "密码至少 8 位，且必须同时包含字母和数字" }, 400);
-      if (!isValidUsername(username)) {
-        return jsonResponse({ error: "用户名只能包含中文、字母、数字、下划线、短横，长度 2-20" }, 400);
-      }
-      // 玉国身份证明文件：必填
-      const idDocTrimmed = String(idDocument || "").trim();
-      if (!idDocTrimmed) return jsonResponse({ error: "请填写玉国身份证明文件" }, 400);
-      // 玉国允许个人行为证件码（证明文件码）：统一 023809，由后端裁决
-      const permitTrimmed = String(permitCode || "").trim();
-      if (!permitTrimmed) return jsonResponse({ error: "请填写玉国允许个人行为证件码（证明文件码）" }, 400);
-      if (permitTrimmed !== "023809") {
-        return jsonResponse({ error: "玉国允许个人行为证件码（证明文件码）不正确，请核对后重新输入", code: "PERMIT_CODE_INVALID" }, 403);
-      }
+      const { email, turnstileToken } = await bodyJson();
+      if (!email) return jsonResponse({ error: "缺少邮箱地址" }, 400);
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email))) return jsonResponse({ error: "邮箱格式不正确" }, 400);
 
       // 人机验证（防止脚本批量刷验证码邮件）
       const { ip: regIp } = getClientInfo();
@@ -3550,8 +3538,94 @@ export default async function (req) {
 
       const emailLower = String(email).toLowerCase();
       const now = new Date().toISOString();
-      // 口令由后端派生（忽略旧前端传来的 passwordHash，避免弱摘要/客户端伪造）
-      const passwordHash = await hashPasswordCloud(String(password), { pepper: PASSWORD_PEPPER });
+
+      // 邮箱查重（未注册且未提交过申请）
+      const { data: emailCheck } = await execTurso("SELECT id FROM users WHERE oauth_id=?", [emailLower]);
+      if (emailCheck.results?.[0]?.response?.result?.rows?.length > 0) return jsonResponse({ error: "该邮箱已被注册" }, 400);
+      const { data: emailRegCheck } = await execTurso("SELECT id FROM registrations WHERE oauth_email=? OR email=?", [emailLower, emailLower]);
+      if (emailRegCheck.results?.[0]?.response?.result?.rows?.length > 0) return jsonResponse({ error: "该邮箱已注册或已提交注册申请" }, 400);
+
+      if (!_registerSchemaReady) {
+        _registerSchemaReady = true;
+        try { await execTurso("ALTER TABLE email_verifications ADD COLUMN purpose TEXT DEFAULT ''", []); } catch (e) {}
+        try { await execTurso("ALTER TABLE email_verifications ADD COLUMN id_document TEXT DEFAULT ''", []); } catch (e) {}
+        try { await execTurso("ALTER TABLE email_verifications ADD COLUMN id_document_password TEXT DEFAULT ''", []); } catch (e) {}
+        try { await execTurso("ALTER TABLE email_verifications ADD COLUMN permit_code TEXT DEFAULT ''", []); } catch (e) {}
+        try { await execTurso("ALTER TABLE registrations ADD COLUMN id_document TEXT DEFAULT ''", []); } catch (e) {}
+        try { await execTurso("ALTER TABLE registrations ADD COLUMN id_document_password TEXT DEFAULT ''", []); } catch (e) {}
+        try { await execTurso("ALTER TABLE registrations ADD COLUMN permit_code TEXT DEFAULT ''", []); } catch (e) {}
+      }
+
+      const code = String(Math.floor(100000 + Math.random() * 900000));
+      // 此时资料尚未填写（第3步才填），只暂存邮箱与验证码；资料字段留空，提交时由 apply 校验并回写留档
+      await execTurso(
+        "INSERT OR REPLACE INTO email_verifications (email, username, password_hash, full_name, birthdate, country, province, city, referrer, code, status, purpose, created_at, id_document, id_document_password, permit_code) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [emailLower, "", "", "", "", "", "", "", "", code, "pending", "register", now, "", "", ""]
+      );
+
+      // 只走 Mailtrap，失败直接报错
+      if (!MAILTRAP_TOKEN) return jsonResponse({ error: "邮件服务未配置，请联系管理员" }, 502);
+      try {
+        await sendVerifyMail(
+          emailLower,
+          "玉国金融 - 注册邮箱验证码 " + code,
+          buildCodeEmail(code, emailLower.split("@")[0], "register"),
+          buildCodeEmailText(code, emailLower.split("@")[0], "register"),
+          "register_code"
+        );
+      } catch (e) {
+        console.error("[mailtrap]", String(e).substring(0, 200));
+        return jsonResponse({ error: "验证码发送失败，请稍后重试或联系管理员" }, 502);
+      }
+
+      return jsonResponse({ ok: true, email: emailLower, message: "验证码已发送到您的邮箱" });
+    }
+
+    // ========== 三步注册 · 第3步：校验验证码 + 提交全部资料（人工审核注册申请） ==========
+    if (path === "/oauth/email/apply" && req.method === "POST") {
+      const body = await bodyJson();
+      const emailLower = String(body.email || "").trim().toLowerCase();
+      const code = String(body.code || "").trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailLower)) return jsonResponse({ error: "邮箱格式不正确" }, 400);
+      if (!/^\d{6}$/.test(code)) return jsonResponse({ error: "请先完成邮箱验证，输入 6 位验证码" }, 400);
+
+      // 资料完整性校验（三步流程：资料随验证码在本步一起提交）
+      const username = String(body.username || "").trim();
+      const password = typeof body.password === "string" ? body.password : "";
+      const fullName = String(body.fullName || "").trim();
+      const birthdate = String(body.birthdate || "").trim();
+      const country = String(body.country || "").trim();
+      const province = String(body.province || "").trim();
+      const city = String(body.city || "").trim();
+      const referrer = String(body.referrer || "").trim();
+      const idDocument = String(body.idDocument || "").trim();
+      const idDocumentPassword = typeof body.idDocumentPassword === "string" ? body.idDocumentPassword : "";
+      const permitCode = String(body.permitCode || "").trim();
+
+      if (!isValidUsername(username)) return jsonResponse({ error: "用户名只能包含中文、字母、数字、下划线、短横，长度 2-20" }, 400);
+      if (!/^(?=.*[A-Za-z])(?=.*\d).{8,}$/.test(password)) return jsonResponse({ error: "密码至少 8 位，且必须同时包含字母和数字" }, 400);
+      if (!idDocument) return jsonResponse({ error: "请填写玉国个人身份证明文件号码" }, 400);
+      if (!idDocumentPassword) return jsonResponse({ error: "请填写玉国个人身份证明文件使用密码" }, 400);
+      // 玉国允许个人行为码（保密口令）：统一 023809，由后端裁决
+      if (!permitCode) return jsonResponse({ error: "请填写玉国允许个人行为码" }, 400);
+      if (permitCode !== "023809") {
+        return jsonResponse({ error: "玉国允许个人行为码不正确，请核对后重新输入", code: "PERMIT_CODE_INVALID" }, 403);
+      }
+
+      // 校验验证码记录（发码阶段只存邮箱与验证码）
+      const vrow = await dbOne(
+        "SELECT created_at FROM email_verifications WHERE email=? AND code=? AND status='pending' AND purpose='register' LIMIT 1",
+        [emailLower, code]
+      );
+      if (!vrow) return jsonResponse({ error: "验证码错误或已过期" }, 400);
+      const createdMs = new Date(vrow[0]).getTime();
+      if (!createdMs || isNaN(createdMs) || Date.now() - createdMs > 30 * 60 * 1000) {
+        await execTurso("UPDATE email_verifications SET status='expired' WHERE email=? AND purpose='register' AND status='pending'", [emailLower]);
+        return jsonResponse({ error: "验证码已过期，请重新发送" }, 400);
+      }
+
+      // 口令由后端派生（前端不参与哈希）
+      const passwordHash = await hashPasswordCloud(password, { pepper: PASSWORD_PEPPER });
 
       // 查重
       const { data: userCheck } = await execTurso("SELECT id FROM users WHERE id=?", [username]);
@@ -3567,91 +3641,28 @@ export default async function (req) {
         _registerSchemaReady = true;
         try { await execTurso("ALTER TABLE email_verifications ADD COLUMN purpose TEXT DEFAULT ''", []); } catch (e) {}
         try { await execTurso("ALTER TABLE email_verifications ADD COLUMN id_document TEXT DEFAULT ''", []); } catch (e) {}
+        try { await execTurso("ALTER TABLE email_verifications ADD COLUMN id_document_password TEXT DEFAULT ''", []); } catch (e) {}
         try { await execTurso("ALTER TABLE email_verifications ADD COLUMN permit_code TEXT DEFAULT ''", []); } catch (e) {}
         try { await execTurso("ALTER TABLE registrations ADD COLUMN id_document TEXT DEFAULT ''", []); } catch (e) {}
+        try { await execTurso("ALTER TABLE registrations ADD COLUMN id_document_password TEXT DEFAULT ''", []); } catch (e) {}
         try { await execTurso("ALTER TABLE registrations ADD COLUMN permit_code TEXT DEFAULT ''", []); } catch (e) {}
       }
-
-      const code = String(Math.floor(100000 + Math.random() * 900000));
-      await execTurso(
-        "INSERT OR REPLACE INTO email_verifications (email, username, password_hash, full_name, birthdate, country, province, city, referrer, code, status, purpose, created_at, id_document, permit_code) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [emailLower, username, passwordHash, fullName || "", birthdate || "", country || "", province || "", city || "", referrer || "", code, "pending", "register", now, idDocTrimmed, permitTrimmed]
-      );
-
-      // 只走 Mailtrap，失败直接报错
-      if (!MAILTRAP_TOKEN) return jsonResponse({ error: "邮件服务未配置，请联系管理员" }, 502);
-      try {
-        await sendVerifyMail(
-          emailLower,
-          "玉国金融 - 注册邮箱验证码 " + code,
-          buildCodeEmail(code, username, "register"),
-          buildCodeEmailText(code, username, "register"),
-          "register_code"
-        );
-      } catch (e) {
-        console.error("[mailtrap]", String(e).substring(0, 200));
-        return jsonResponse({ error: "验证码发送失败，请稍后重试或联系管理员" }, 502);
-      }
-
-      return jsonResponse({ ok: true, email: emailLower, message: "验证码已发送到您的邮箱" });
-    }
-
-    // ========== 人工审核注册申请（必须先通过邮箱验证码校验） ==========
-    if (path === "/oauth/email/apply" && req.method === "POST") {
-      const body = await bodyJson();
-      const emailLower = String(body.email || "").trim().toLowerCase();
-      const code = String(body.code || "").trim();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailLower)) return jsonResponse({ error: "邮箱格式不正确" }, 400);
-      if (!/^\d{6}$/.test(code)) return jsonResponse({ error: "请先完成邮箱验证，输入 6 位验证码" }, 400);
-
-      // 从验证码记录读取注册信息（不直接信任客户端提交的资料）
-      const vrow = await dbOne(
-        "SELECT username, password_hash, full_name, birthdate, country, province, city, referrer, created_at, id_document, permit_code FROM email_verifications WHERE email=? AND code=? AND status='pending' AND purpose='register' LIMIT 1",
-        [emailLower, code]
-      );
-      if (!vrow) return jsonResponse({ error: "验证码错误或已过期" }, 400);
-      const createdMs = new Date(vrow[8]).getTime();
-      if (!createdMs || isNaN(createdMs) || Date.now() - createdMs > 30 * 60 * 1000) {
-        await execTurso("UPDATE email_verifications SET status='expired' WHERE email=? AND purpose='register' AND status='pending'", [emailLower]);
-        return jsonResponse({ error: "验证码已过期，请重新发送" }, 400);
-      }
-      const username = String(vrow[0] || "");
-      const passwordHash = String(vrow[1] || "");
-      const fullName = String(vrow[2] || "");
-      const birthdate = String(vrow[3] || "");
-      const country = String(vrow[4] || "");
-      const province = String(vrow[5] || "");
-      const city = String(vrow[6] || "");
-      const referrer = String(vrow[7] || "");
-      const idDocument = String(vrow[9] || "");
-      const permitCode = String(vrow[10] || "");
-      if (!username || !passwordHash) return jsonResponse({ error: "注册信息已失效，请重新获取验证码" }, 400);
-      // 证明文件码二次裁决（防止暂存记录被绕过校验写入）
-      if (permitCode !== "023809") {
-        return jsonResponse({ error: "玉国允许个人行为证件码（证明文件码）不正确，请重新提交注册", code: "PERMIT_CODE_INVALID" }, 403);
-      }
-
-      // 再次查重
-      const { data: userCheck } = await execTurso("SELECT id FROM users WHERE id=?", [username]);
-      if (userCheck.results?.[0]?.response?.result?.rows?.length > 0) return jsonResponse({ error: "该用户名已被使用" }, 400);
-      const { data: regCheck } = await execTurso("SELECT id FROM registrations WHERE username=?", [username]);
-      if (regCheck.results?.[0]?.response?.result?.rows?.length > 0) return jsonResponse({ error: "该用户名已被使用" }, 400);
-      const { data: emailCheck } = await execTurso("SELECT id FROM users WHERE oauth_id=?", [emailLower]);
-      if (emailCheck.results?.[0]?.response?.result?.rows?.length > 0) return jsonResponse({ error: "该邮箱已被注册" }, 400);
-      const { data: emailRegCheck } = await execTurso("SELECT id FROM registrations WHERE oauth_email=? OR email=?", [emailLower, emailLower]);
-      if (emailRegCheck.results?.[0]?.response?.result?.rows?.length > 0) return jsonResponse({ error: "该邮箱已注册或已提交注册申请" }, 400);
 
       const now = new Date().toISOString();
       const regId = crypto.randomUUID ? crypto.randomUUID() : (Date.now().toString(36) + Math.random().toString(36).substring(2,15));
       await execTurso(
-        "INSERT OR REPLACE INTO registrations (id, username, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, oauth_email, email, created_at, id_document, permit_code) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [regId, username, passwordHash, fullName, birthdate, country, province, city, referrer, "pending", "email", emailLower, emailLower, emailLower, now, idDocument, permitCode]
+        "INSERT OR REPLACE INTO registrations (id, username, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, oauth_email, email, created_at, id_document, id_document_password, permit_code) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [regId, username, passwordHash, fullName, birthdate, country, province, city, referrer, "pending", "email", emailLower, emailLower, emailLower, now, idDocument, idDocumentPassword, permitCode]
       );
       await execTurso(
         "INSERT INTO users (id, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, email, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET oauth_provider=EXCLUDED.oauth_provider, oauth_id=EXCLUDED.oauth_id, email=EXCLUDED.email, updated_at=EXCLUDED.updated_at",
         [username, passwordHash, fullName, birthdate, country, province, city, referrer, "pending", "email", emailLower, emailLower, now, now]
       );
-      await execTurso("UPDATE email_verifications SET status='verified', verified_at=? WHERE email=? AND purpose='register'", [now, emailLower]);
+      // 资料回写验证记录留档，并标记已验证
+      await execTurso(
+        "UPDATE email_verifications SET status='verified', verified_at=?, username=?, full_name=?, birthdate=?, country=?, province=?, city=?, referrer=?, id_document=?, id_document_password=?, permit_code=? WHERE email=? AND purpose='register'",
+        [now, username, fullName, birthdate, country, province, city, referrer, idDocument, idDocumentPassword, permitCode, emailLower]
+      );
 
       // 不签发登录 token，等待管理员审核通过后使用注册密码登录
       return jsonResponse({
