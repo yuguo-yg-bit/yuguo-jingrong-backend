@@ -352,7 +352,7 @@ export default async function (req) {
     }
 
  if (path === "/health") {
-      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-stable-20270101-c" });
+      return jsonResponse({ ok: true, time: new Date().toISOString(), build: "free-reg-20270102-a" });
     }
 
     // ========== 国家/地区判断（用于地区限制） ==========
@@ -391,7 +391,7 @@ export default async function (req) {
         "ALTER TABLE user_levels ADD COLUMN cover TEXT DEFAULT ''",
         "ALTER TABLE user_levels ADD COLUMN last_wheel_free TEXT DEFAULT ''",
         "ALTER TABLE user_levels ADD COLUMN discount_backup TEXT DEFAULT '[]'",
-        // 玉国虚拟个人钱包（玉币为虚构虚拟币，1 玉币 = 10 元人民币仅作站内换算展示）
+        // 玉国个人钱包（玉币为虚构币，1 玉币 = 10 元人民币仅作站内换算展示）
         "CREATE TABLE IF NOT EXISTS wallet_accounts (user_id TEXT PRIMARY KEY, balance_cents INTEGER NOT NULL DEFAULT 0, created_at TEXT, updated_at TEXT)",
         "CREATE TABLE IF NOT EXISTS yuguo_id_docs (doc_no TEXT PRIMARY KEY, pw_hash TEXT NOT NULL, holder_name TEXT DEFAULT '', bound_user_id TEXT DEFAULT '', bound_at TEXT DEFAULT '', status TEXT DEFAULT 'active', created_at TEXT, updated_at TEXT, preset_cents INTEGER NOT NULL DEFAULT 0)",
         "ALTER TABLE yuguo_id_docs ADD COLUMN preset_cents INTEGER NOT NULL DEFAULT 0",
@@ -3016,8 +3016,8 @@ export default async function (req) {
       }
     }
 
-    // ========== 玉国虚拟个人钱包 ==========
-    // 玉币是玉国虚拟国度内的虚构虚拟币（1 玉币 = 10 元人民币仅作站内换算展示，非真实货币）。
+    // ========== 玉国个人钱包 ==========
+    // 玉币是玉国国度内的虚构币（1 玉币 = 10 元人民币仅作站内换算展示，非真实货币）。
     // 用户首次进入工作台必须绑定「玉国个人身份证明文件号码 + 使用密码」后才能使用钱包；
     // 余额只能由管理员/客服在后台调整，前端不提供任何直接改余额的通道。
     const WALLET_RATE_CNY = 10;
@@ -3526,12 +3526,21 @@ export default async function (req) {
 
     // ========== 注册强制邮箱验证（仅 Mailtrap，验证通过后再提交人工审核） ==========
     if (path === "/oauth/email/apply-send-code" && req.method === "POST") {
-      const { email, username, password, passwordHash: clientHash, fullName, birthdate, country, province, city, referrer, turnstileToken } = await bodyJson();
+      const { email, username, password, passwordHash: clientHash, fullName, birthdate, country, province, city, referrer, idDocument, permitCode, turnstileToken } = await bodyJson();
       if (!email || !username || !password) return jsonResponse({ error: "缺少必填字段" }, 400);
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return jsonResponse({ error: "邮箱格式不正确" }, 400);
       if (!/^(?=.*[A-Za-z])(?=.*\d).{8,}$/.test(String(password))) return jsonResponse({ error: "密码至少 8 位，且必须同时包含字母和数字" }, 400);
       if (!isValidUsername(username)) {
         return jsonResponse({ error: "用户名只能包含中文、字母、数字、下划线、短横，长度 2-20" }, 400);
+      }
+      // 玉国身份证明文件：必填
+      const idDocTrimmed = String(idDocument || "").trim();
+      if (!idDocTrimmed) return jsonResponse({ error: "请填写玉国身份证明文件" }, 400);
+      // 玉国允许个人行为证件码（证明文件码）：统一 023809，由后端裁决
+      const permitTrimmed = String(permitCode || "").trim();
+      if (!permitTrimmed) return jsonResponse({ error: "请填写玉国允许个人行为证件码（证明文件码）" }, 400);
+      if (permitTrimmed !== "023809") {
+        return jsonResponse({ error: "玉国允许个人行为证件码（证明文件码）不正确，请核对后重新输入", code: "PERMIT_CODE_INVALID" }, 403);
       }
 
       // 人机验证（防止脚本批量刷验证码邮件）
@@ -3557,12 +3566,16 @@ export default async function (req) {
       if (!_registerSchemaReady) {
         _registerSchemaReady = true;
         try { await execTurso("ALTER TABLE email_verifications ADD COLUMN purpose TEXT DEFAULT ''", []); } catch (e) {}
+        try { await execTurso("ALTER TABLE email_verifications ADD COLUMN id_document TEXT DEFAULT ''", []); } catch (e) {}
+        try { await execTurso("ALTER TABLE email_verifications ADD COLUMN permit_code TEXT DEFAULT ''", []); } catch (e) {}
+        try { await execTurso("ALTER TABLE registrations ADD COLUMN id_document TEXT DEFAULT ''", []); } catch (e) {}
+        try { await execTurso("ALTER TABLE registrations ADD COLUMN permit_code TEXT DEFAULT ''", []); } catch (e) {}
       }
 
       const code = String(Math.floor(100000 + Math.random() * 900000));
       await execTurso(
-        "INSERT OR REPLACE INTO email_verifications (email, username, password_hash, full_name, birthdate, country, province, city, referrer, code, status, purpose, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [emailLower, username, passwordHash, fullName || "", birthdate || "", country || "", province || "", city || "", referrer || "", code, "pending", "register", now]
+        "INSERT OR REPLACE INTO email_verifications (email, username, password_hash, full_name, birthdate, country, province, city, referrer, code, status, purpose, created_at, id_document, permit_code) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [emailLower, username, passwordHash, fullName || "", birthdate || "", country || "", province || "", city || "", referrer || "", code, "pending", "register", now, idDocTrimmed, permitTrimmed]
       );
 
       // 只走 Mailtrap，失败直接报错
@@ -3593,7 +3606,7 @@ export default async function (req) {
 
       // 从验证码记录读取注册信息（不直接信任客户端提交的资料）
       const vrow = await dbOne(
-        "SELECT username, password_hash, full_name, birthdate, country, province, city, referrer, created_at FROM email_verifications WHERE email=? AND code=? AND status='pending' AND purpose='register' LIMIT 1",
+        "SELECT username, password_hash, full_name, birthdate, country, province, city, referrer, created_at, id_document, permit_code FROM email_verifications WHERE email=? AND code=? AND status='pending' AND purpose='register' LIMIT 1",
         [emailLower, code]
       );
       if (!vrow) return jsonResponse({ error: "验证码错误或已过期" }, 400);
@@ -3610,7 +3623,13 @@ export default async function (req) {
       const province = String(vrow[5] || "");
       const city = String(vrow[6] || "");
       const referrer = String(vrow[7] || "");
+      const idDocument = String(vrow[9] || "");
+      const permitCode = String(vrow[10] || "");
       if (!username || !passwordHash) return jsonResponse({ error: "注册信息已失效，请重新获取验证码" }, 400);
+      // 证明文件码二次裁决（防止暂存记录被绕过校验写入）
+      if (permitCode !== "023809") {
+        return jsonResponse({ error: "玉国允许个人行为证件码（证明文件码）不正确，请重新提交注册", code: "PERMIT_CODE_INVALID" }, 403);
+      }
 
       // 再次查重
       const { data: userCheck } = await execTurso("SELECT id FROM users WHERE id=?", [username]);
@@ -3625,8 +3644,8 @@ export default async function (req) {
       const now = new Date().toISOString();
       const regId = crypto.randomUUID ? crypto.randomUUID() : (Date.now().toString(36) + Math.random().toString(36).substring(2,15));
       await execTurso(
-        "INSERT OR REPLACE INTO registrations (id, username, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, oauth_email, email, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [regId, username, passwordHash, fullName, birthdate, country, province, city, referrer, "pending", "email", emailLower, emailLower, emailLower, now]
+        "INSERT OR REPLACE INTO registrations (id, username, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, oauth_email, email, created_at, id_document, permit_code) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [regId, username, passwordHash, fullName, birthdate, country, province, city, referrer, "pending", "email", emailLower, emailLower, emailLower, now, idDocument, permitCode]
       );
       await execTurso(
         "INSERT INTO users (id, password_hash, full_name, birthdate, country, province, city, referrer, review_status, oauth_provider, oauth_id, email, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET oauth_provider=EXCLUDED.oauth_provider, oauth_id=EXCLUDED.oauth_id, email=EXCLUDED.email, updated_at=EXCLUDED.updated_at",
